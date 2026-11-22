@@ -132,35 +132,52 @@ they move on, store it.**
 - **Keys typed after the last read** are added at its caret from keystroke
   capture: the hook queues each character it admitted for an edit key, with
   that key's place among the edit keys and the native focus it was typed
-  into. When an edit ends, the characters of the edit keys after its last
-  read are inserted at that read's caret, only when no edit key arrived while
-  the read ran, the caret was bare (no selection) with nothing but
-  whitespace after it on its line, and every one of those
-  keys typed exactly one character into the read's native focus; a
-  Backspace, Delete, paste, `VK_PROCESSKEY` or `VK_PACKET` key among them, a
-  character typed elsewhere, or one the queue dropped adds nothing. The hook
+  into. When an edit ends, the characters of the edit keys since its last
+  read started are inserted at that read's caret, only when the caret was
+  bare (no selection), no key of a later edit arrived while the read ran,
+  and every one of those keys typed exactly one character into the read's
+  native focus; a Backspace, Delete, paste, `VK_PROCESSKEY` or `VK_PACKET`
+  key among them, a character typed elsewhere, or one the queue dropped adds
+  nothing. Keys that arrived while the read ran may already show in it: the
+  most of them that the text before the caret ends with are taken as shown
+  and only the rest are added (a key that repeats the character before the
+  caret, as in a doubled letter, can be taken as shown when it was not, and
+  is then missing). The hook
   sees raw keys, so keys composed by an IME or a dead key are added as the
   plain characters keystroke capture maps them to. Keys after Enter (by the
   edit count taken at the Enter key) belong to the next edit, and an edit
   ended by another field's read gets none. Text after the caret may be an
   app's inline suggestion (ghost text) that the keys overtype rather than
-  push along, so keys are never added in front of it; that edit keeps its
-  last read.
-  `keys_added` records how many were added (all or none of
-  `keys_after_read`).
+  push along, so keys are added in front of it only when it is the same as
+  the text after the caret of the edit's "before": the keys pushed along
+  what followed the caret before the typing began. A "before" taken where an
+  earlier edit idled does not count, as a suggestion may have been showing
+  then. Otherwise that edit keeps its last read.
+  `keys_added` records how many were added (`keys_after_read` counts the
+  keys since the last read started, some of which it may show).
 - An edit is stored only if its "after" differs from its "before". With no
   read since it began, its "after" is its "before" with the keys typed since
   added as above; one that cannot be completed that way is dropped and
   counted as `lost`. Stored "before"/"after" keep only the lines that differ
-  (the common leading and trailing lines are removed). Paragraph reads are
+  (the common leading and trailing lines are removed), and nothing is stored
+  when both are blank (a blank line added or removed). An edit with no
+  "before" stores only its caret's own paragraph (or a selection start's):
+  the paragraph before it is read only to line up with a "before", and an
+  "after" that is blank there is not stored. Paragraph reads are
   first lined up: each starts at the paragraph before its caret's, so after
   the caret moved down a line (a new line typed, or an Enter read taken
   before the new line showed) the "after" starts a line below the "before",
   and the other way round after it moved up. When one read's first line
   (not blank) is a later line of the other, the lines above it, which only
-  one read covers, are dropped rather than stored as changed; not when
-  either first line is repeated in the reads (a repeated line, not a moved
-  start), nor for an "after" that is the "before" with keys added.
+  one read covers, are dropped rather than stored as changed. After the
+  caret moved up, when no "after" line equals the "before"'s first line
+  (that line was itself edited between the reads, as by a Backspace back
+  into the paragraph above), the one "after" line that is it edited in one
+  place lines them up: what the two share at the start and end is at least
+  8 characters and half the shorter line; two such lines line up nothing,
+  and the other direction needs an equal line. Not when either first line is repeated in the reads (a repeated
+  line, not a moved start), nor for an "after" that is the "before" with
+  keys added.
 - Signals seen in the same 25 ms poll are taken as caret first, then editing.
 
 Reads happen 300 ms after the last edit key, 150 ms after Enter and 250 ms
@@ -266,7 +283,9 @@ happen while the user is not typing or moving the caret.
   page, and the clamp keeps a chat box's read out of the conversation around
   it. `GetText` is called with the size limit. The `Value` fallback is used
   only for `Edit` controls under an unrelaxed decision. In multi-line editors
-  the paragraph before the caret can hold text the user did not type; in a
+  the paragraph before the caret can hold text the user did not type (an
+  edit with a "before" stores it only when it changed or the reads could
+  not be lined up; one without stores only the caret's paragraph); in a
   terminal the line window keeps only the input from its prompt, but text
   below the prompt above the caret (output of a command still running while
   the user types ahead) can remain, and an output line that starts with the
@@ -339,17 +358,22 @@ the UIA breaker metrics.
   edit, an edit begun inside a wrapped input (on its prompt row or a row
   below), the remembered prompt forgotten at Enter and relearnt, and not
   used for a caret line with another prompt (a shell after Ctrl+D, a row
-  with `>`), keys added after the last read and to an edit never read, and
-  not added (a key without a character, another focus, a key during the
-  read, text after the caret such as an inline suggestion), keys after
+  with `>`), keys added after the last read and to an edit never read, keys
+  that arrived during the read added unless they show, keys added before
+  text the "before" already had (mid-line), and not added (a key without a
+  character, another focus, text after the caret such as an inline
+  suggestion, also one showing where the last edit idled), keys after
   Enter, when a line window replaces a paragraph read, line windows as
   "before" only at the prompt (also after an idle end), no "before" read
   another way, typing reads a second apart and a busy provider during typing,
   paragraph reads cut to the paragraph before the caret's (a new line after
   Enter) and at the end of the caret's paragraph, or a selection's with a
   known end (a chat app's buttons), reads starting at different paragraphs lined up (a line
-  typed below, an Enter read taken before the new line showed), and an
-  edit's span from its first key to its last or its Enter.
+  typed below, an Enter read taken before the new line showed, a first line
+  edited in one place, but not one edited a lot or two lines like it), an
+  edit without a "before" keeping only its caret's paragraph, edits that
+  change nothing visible not stored, and an edit's span from its first key
+  to its last or its Enter.
 - Breaker: a costly or slow read stops and paces reads but not probes; a
   slow probe paces reads too.
 - Storage and screening: `decide_ui_event` with a secret only in
@@ -363,10 +387,13 @@ the UIA breaker metrics.
 - Paste or cut through a right-click or menu sends no edit key: the edit is
   not seen until a later key.
 - Text typed after the last read is added from keystroke capture only when
-  every key typed one character at the end of its line (see the model);
-  typing in the middle of a line after the last read is not added, and an
-  inline suggestion the user had not accepted is stored as the last read
-  showed it (a suggestion over several lines is not recognised). Otherwise
+  every key typed one character (see the model); typing in the middle of a
+  line after the last read is added only before text the "before" already
+  had after its caret, and an inline suggestion the user had not accepted is
+  stored as the last read showed it (a suggestion over several lines is not
+  recognised; a suggestion that was already showing after the caret in a
+  "before" taken at a caret move or Enter, not an idle end, can have keys
+  added in front of it). Otherwise
   it is missing from "after" (`keys_after_read` counts those keys,
   `keys_added` is 0), and an edit with no read and no "before" is dropped
   (`lost`). The characters come from keystroke capture's own key mapping,
@@ -397,10 +424,17 @@ the UIA breaker metrics.
   paragraph (several lines typed between reads) is not lined up, so the
   paragraph above the first read is stored as changed; paragraphs after the
   caret's are not read, so deleting them (Ctrl+Shift+End, then Delete) is
-  not seen, a line deleted forward (Delete at a line's end) shows as the
-  joined line typed, and a Backspace at a paragraph's start shows the
-  paragraph above the joined one as changed; a selection whose end the read
-  cannot place keeps the text after it (a chat app's buttons).
+  not seen, and a line deleted forward (Delete at a line's end) shows as the
+  joined line typed; a Backspace at a paragraph's start is lined up by the
+  joined line, unless the paragraph above it is under 8 characters or
+  another line is like it, when the paragraph above the joined one shows as
+  changed; a selection whose end the read cannot place keeps the text after
+  it (a chat app's buttons). An edit without a "before" whose caret's
+  paragraph the read bounds cut off stores nothing.
+- An edit typed before any read (its "after" is its "before" with keys
+  added) adds them in front of whatever followed its caret then, which may
+  be an app's own text on that line (a chat box's buttons), stored as if in
+  the field.
 - While a process's read breaker is open (1 s to 30 s), reads there cannot
   start; after 2 s the open edit and baseline are given up, counted only as
   `not_now`.

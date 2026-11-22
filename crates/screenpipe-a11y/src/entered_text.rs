@@ -262,6 +262,14 @@ pub struct CaretText {
     pub source: TextSource,
     /// The bare caret's line and byte column in `lines`, when known.
     caret: Option<(usize, usize)>,
+    /// The first line in `lines` of the caret's own paragraph (0 when
+    /// unknown, and for a line window; `lines.len()` when the bounds cut it
+    /// off): the lines above it are the paragraph before, read only to line
+    /// up with another read.
+    own: usize,
+    /// This read ended an edit by idling and became the next "before": an
+    /// app's inline suggestion may still show after its caret.
+    idle_after: bool,
     /// A line window's prompt ([`Prompt`]).
     prompt: Option<Prompt>,
     /// A line window with its caret right after its prompt and no input: the
@@ -296,18 +304,21 @@ impl CaretText {
         window_title: Option<String>,
     ) -> Self {
         let caret = caret.filter(|at| text.is_char_boundary(at.offset));
-        let (text, caret, prompt, at_empty_prompt) = if source == TextSource::TextPatternLines {
+        let (text, caret, own, prompt, at_empty_prompt) = if source == TextSource::TextPatternLines
+        {
             match caret.map(|at| (at.selection, cut_window(text, at.offset, prompt))) {
                 Some((selection, window)) => (
                     window.text,
                     (!selection).then_some(window.caret),
+                    0,
                     window.prompt,
                     window.at_empty_prompt,
                 ),
-                None => (String::new(), None, None, false),
+                None => (String::new(), None, 0, None, false),
             }
         } else {
             let start = caret.map_or(0, |at| previous_paragraph(&text[..at.offset]));
+            let own = caret.map_or(start, |at| paragraph_start(&text[..at.offset]));
             // A read ends with the paragraph of the caret (or of a selection's
             // end, when known): a provider whose paragraph runs on past the
             // field's text (a chat app's buttons after its message box) adds
@@ -327,6 +338,7 @@ impl CaretText {
             (
                 text[start..end].to_string(),
                 caret.map(|at| at - start),
+                lines_of(&text[start..own]).len() - 1,
                 None,
                 false,
             )
@@ -345,6 +357,8 @@ impl CaretText {
             .filter(|&at| at <= end)
             .map(|at| locate(&text[..at]))
             .filter(|&(row, _)| row < lines.len());
+        // Past the last line when the bounds cut the caret's paragraph off.
+        let own = own.min(lines.len());
         Self {
             target,
             focus,
@@ -352,6 +366,8 @@ impl CaretText {
             truncated,
             source,
             caret,
+            own,
+            idle_after: false,
             prompt,
             at_empty_prompt,
             edits: (0, 0),
@@ -362,7 +378,7 @@ impl CaretText {
 
     /// The field holds no visible text.
     fn is_blank(&self) -> bool {
-        self.lines.iter().all(|line| line.trim().is_empty())
+        blank(&self.lines)
     }
 
     /// This read as the next edit's "before". A line window qualifies only
@@ -373,33 +389,69 @@ impl CaretText {
         (self.source != TextSource::TextPatternLines || self.at_empty_prompt).then_some(self)
     }
 
-    /// This read with the characters typed after it inserted at its caret
-    /// (`typed`, for edit keys up to the count `edits`), and how many. Only
-    /// when no edit key arrived while it was read, it has a bare caret with
-    /// nothing but whitespace after it on its line, and every edit key since
-    /// typed exactly one character into its native focus: a Backspace,
-    /// Delete, paste or IME input among them (no character), or one typed
-    /// elsewhere, adds nothing. Text after the caret may be an app's inline
-    /// suggestion that the keys overtype, not text they push along.
-    fn with_typed(&self, typed: &[TypedChar], edits: u64) -> Option<(Self, u64)> {
+    /// This read with the characters typed since it started inserted at its
+    /// caret (`typed`, for edit keys up to the count `edits`), and how many.
+    /// Only when it has a bare caret, no key after `edits` arrived while it
+    /// was read, and every edit key since it started typed exactly one
+    /// character into its native focus: a Backspace, Delete, paste or IME
+    /// input among them (no character), or one typed elsewhere, adds
+    /// nothing. Keys that arrived while it was read may already show: the
+    /// most of them that the text before its caret ends with are taken as
+    /// shown. Text after the caret on its line may be an app's inline
+    /// suggestion that the keys overtype, not text they push along: keys are
+    /// added before it only when it is the text after the caret of `before`
+    /// (read before the edit began, and not where an earlier edit idled),
+    /// which the keys pushed along.
+    fn with_typed(
+        &self,
+        typed: &[TypedChar],
+        edits: u64,
+        before: Option<&CaretText>,
+    ) -> Option<(Self, u64)> {
         let (started, ended) = self.edits;
         let (row, column) = self.caret?;
-        if started != ended || edits <= ended || !self.lines[row][column..].trim().is_empty() {
+        if edits < ended {
             return None;
         }
-        let keys = (ended + 1..=edits)
+        let tail = &self.lines[row][column..];
+        let known_tail = tail.trim().is_empty()
+            || before.is_some_and(|before| {
+                !before.idle_after
+                    && before
+                        .caret
+                        .is_some_and(|(row, column)| before.lines[row][column..] == *tail)
+            });
+        if !known_tail {
+            return None;
+        }
+        let keys = (started + 1..=edits)
             .map(|edit| {
                 typed
                     .iter()
                     .find(|typed| typed.edit == edit && typed.focus == self.focus)
                     .map(|typed| typed.ch)
             })
-            .collect::<Option<String>>()?;
+            .collect::<Option<Vec<char>>>()?;
+        let head = &self.lines[row][..column];
+        let during = (ended - started) as usize;
+        let shown = (0..=during)
+            .rev()
+            .find(|&count| head.ends_with(&keys[..count].iter().collect::<String>()))
+            .unwrap_or(0);
+        let keys = keys[shown..].iter().collect::<String>();
+        if keys.is_empty() {
+            return None;
+        }
         let mut text = self.clone();
         text.lines[row].insert_str(column, &keys);
         text.caret = Some((row, column + keys.len()));
-        Some((text, edits - ended))
+        Some((text, (edits - started) - shown as u64))
     }
+}
+
+/// The lines hold no visible text.
+fn blank(lines: &[String]) -> bool {
+    lines.iter().all(|line| line.trim().is_empty())
 }
 
 /// `text` split into lines at every kind of line break, `\r\n` once.
@@ -417,12 +469,7 @@ fn lines_of(text: &str) -> Vec<String> {
 /// before and after typing on a new line would otherwise cover different
 /// paragraphs, and none of their lines would match.
 fn previous_paragraph(head: &str) -> usize {
-    let after_last_break = |text: &str| {
-        text.rfind(PARAGRAPH_BREAKS).map_or(0, |at| {
-            at + text[at..].chars().next().map_or(0, char::len_utf8)
-        })
-    };
-    let own = after_last_break(head);
+    let own = paragraph_start(head);
     if own == 0 {
         return 0;
     }
@@ -432,7 +479,14 @@ fn previous_paragraph(head: &str) -> usize {
         Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
         None => &above[..own - above.chars().next_back().map_or(0, char::len_utf8)],
     };
-    after_last_break(above)
+    paragraph_start(above)
+}
+
+/// Where the paragraph `head` (a text up to its caret) ends in begins.
+fn paragraph_start(head: &str) -> usize {
+    head.rfind(PARAGRAPH_BREAKS).map_or(0, |at| {
+        at + head[at..].chars().next().map_or(0, char::len_utf8)
+    })
 }
 
 /// The line and byte column, in [`lines_of`]'s lines, of the end of `head`
@@ -657,11 +711,11 @@ pub struct EditDetail {
     pub baseline: bool,
     /// A read window was cut to the bounds.
     pub truncated: bool,
-    /// Edit keys pressed after the read that supplied "after" (their effect
-    /// may be missing from it).
+    /// Edit keys pressed since the read that supplied "after" started (the
+    /// effect of some may be missing from it).
     pub keys_after_read: u64,
     /// Of those, the keys whose characters were added at the caret from
-    /// keystroke capture (all of them or none).
+    /// keystroke capture (none, or all that the read did not show).
     pub keys_added: u64,
 }
 
@@ -692,21 +746,51 @@ impl FinishedEdit {
 /// down a line (a new line typed) starts the "after" a line below the
 /// "before", and a caret moved up the other way round: the lines above the
 /// other read's first line, which only one read covers, are dropped rather
-/// than stored as changed. Not when either first line is repeated (in its own
-/// read or the other), which may be a repeated line rather than a moved
-/// start, and a blank first line is too common to line up by.
+/// than stored as changed. After a caret moved up, the "before"'s first line
+/// may itself have been edited between the reads (a Backspace back into the
+/// paragraph above): with no equal line, the one "after" line that is it
+/// edited ([`edited_from`]) lines them up (not the other way round, where
+/// similar lines in a list or code are likelier than such an edit). Not
+/// when either first line is repeated (in its own read or the
+/// other), which may be a repeated line rather than a moved start, and a
+/// blank first line is too common to line up by.
 fn aligned<'a>(before: &'a [String], after: &'a [String]) -> (&'a [String], &'a [String]) {
-    // `lines` from `other`'s first line on, when that is a later line of it.
-    let below = |lines: &'a [String], other: &'a [String]| {
+    // `lines` from `other`'s first line on, when that is a later line of it
+    // (or, `edited`, that line edited).
+    let below = |lines: &'a [String], other: &'a [String], edited: bool| {
         let first = other.first().filter(|line| !line.trim().is_empty())?;
-        let at = lines.iter().position(|line| line == first)?;
+        let at = match lines.iter().position(|line| line == first) {
+            Some(at) => at,
+            None if !edited => return None,
+            None => {
+                let mut like = (0..lines.len()).filter(|&at| edited_from(&lines[at], first));
+                let at = like.next()?;
+                like.next().is_none().then_some(at)?
+            }
+        };
         let repeated = other[1..].contains(first) || other.contains(&lines[0]);
         (at > 0 && !repeated).then(|| &lines[at..])
     };
-    if let Some(before) = below(before, after) {
+    if let Some(before) = below(before, after, false) {
         return (before, after);
     }
-    (before, below(after, before).unwrap_or(after))
+    (before, below(after, before, true).unwrap_or(after))
+}
+
+/// Whether `line` is `other` edited in one place: what they share at the
+/// start and at the end is at least 8 characters and half the shorter one.
+fn edited_from(line: &str, other: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (line.chars().collect(), other.chars().collect());
+    let shorter = a.len().min(b.len());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let shared = prefix + suffix;
+    shared >= 8 && 2 * shared >= shorter
 }
 
 /// Remove the lines `before` and `after` share at the start and at the end,
@@ -1062,15 +1146,25 @@ impl EditTracker {
         let open = self.open.take()?;
         if ended == Ended::Idle {
             self.baseline = open.after.clone().and_then(CaretText::into_baseline);
+            if let Some(baseline) = &mut self.baseline {
+                baseline.idle_after = true;
+            }
         }
         let Some(read) = open.read() else {
             self.lost.push(ended);
             return None;
         };
+        // A "before" from another field, or read another way (a paragraph
+        // read of a terminal's whole buffer before it grew into line
+        // windows), is not this edit's.
+        let before = open
+            .before
+            .as_ref()
+            .filter(|before| before.target == read.target && before.source == read.source);
         let keys_after_read = edits.saturating_sub(read.edits.0);
         // Keys after another field's read was seen are not this edit's.
         let added = (ended != Ended::FocusChanged)
-            .then(|| read.with_typed(&self.typed, edits))
+            .then(|| read.with_typed(&self.typed, edits, before))
             .flatten();
         // The "before" itself with keys added: one read, nothing to line up.
         let one_read = open.after.is_none();
@@ -1082,13 +1176,7 @@ impl EditTracker {
                 return None;
             }
         };
-        // A "before" from another field, or read another way (a paragraph
-        // read of a terminal's whole buffer before it grew into line
-        // windows), is not this edit's.
-        let before = open
-            .before
-            .filter(|before| before.target == after.target && before.source == after.source);
-        let (before_lines, after_lines) = match &before {
+        let (before_lines, after_lines) = match before {
             Some(before) => {
                 let (b, a) = if one_read || after.source == TextSource::TextPatternLines {
                     (before.lines.as_slice(), after.lines.as_slice())
@@ -1096,12 +1184,21 @@ impl EditTracker {
                     aligned(&before.lines, &after.lines)
                 };
                 let (b, a) = changed_lines(b, a);
-                if b == a {
+                // Nothing visible changed (a blank line added or removed).
+                if b == a || (blank(b) && blank(a)) {
                     return None;
                 }
                 (Some(b), a)
             }
-            None => (None, after.lines.as_slice()),
+            // Nothing to line up with: the caret's own paragraph, without
+            // the one before it.
+            None => {
+                let own = &after.lines[after.own..];
+                if blank(own) {
+                    return None;
+                }
+                (None, own)
+            }
         };
         Some(FinishedEdit {
             before: before_lines.map(|lines| lines.join("\n")),
@@ -1689,15 +1786,68 @@ mod tests {
             (3, 0)
         );
 
-        // Typed in the middle and sent before any read: nothing to store.
+        // A suggestion showing where the last edit idled is no "before"
+        // text: typed into it and sent before any read, nothing to store.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "\u{2038}"));
+        sim.type_chars("say ");
+        sim.answer(ReadKind::Pause, read(FIELD, "say \u{2038}there"));
+        sim.tick(IDLE_END);
+        assert_eq!(sim.finished.len(), 1);
+        sim.type_chars("the");
+        sim.signal(Signal::Enter);
+        sim.answer(ReadKind::Enter, read(FIELD, ""));
+        assert_eq!(sim.finished.len(), 1);
+        assert_eq!(sim.tracker.take_lost(), [Ended::Submitted]);
+
+        // A suggestion that repeats the end of another line of the "before"
+        // is still not text the keys pushed along.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "Kind regards,\n\u{2038}"));
+        sim.type_chars("Kind regar");
+        sim.answer(
+            ReadKind::Pause,
+            read(FIELD, "Kind regards,\nKind regar\u{2038}ds,"),
+        );
+        sim.type_chars("ds,");
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        let edit = &sim.finished[0];
+        assert_eq!(edit.after, "Kind regards,");
+        assert_eq!(edit.detail.keys_added, 0);
+    }
+
+    #[test]
+    fn keys_are_added_before_text_the_before_already_had() {
+        // Typed in the middle and sent before any read.
         let mut sim = Sim::new();
         sim.signal(Signal::Caret);
         sim.answer(ReadKind::Settle, read(FIELD, "say \u{2038}there"));
         sim.type_chars("hi ");
         sim.signal(Signal::Enter);
         sim.answer(ReadKind::Enter, read(FIELD, ""));
-        assert!(sim.finished.is_empty());
-        assert_eq!(sim.tracker.take_lost(), [Ended::Submitted]);
+        let edit = &sim.finished[0];
+        assert_eq!(edit.before.as_deref(), Some("say there"));
+        assert_eq!(edit.after, "say hi there");
+        assert_eq!(edit.detail.keys_added, 3);
+
+        // Typed after the last read, in the middle of a line.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "per \u{2038}volume"));
+        sim.type_chars("for");
+        sim.answer(ReadKind::Pause, read(FIELD, "per for\u{2038}volume"));
+        sim.type_chars("tnight ");
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        let edit = &sim.finished[0];
+        assert_eq!(edit.after, "per fortnight volume");
+        assert_eq!(
+            (edit.detail.keys_after_read, edit.detail.keys_added),
+            (7, 7)
+        );
     }
 
     #[test]
@@ -1736,25 +1886,27 @@ mod tests {
         sim.answer(ReadKind::Enter, read(FIELD, ""));
         assert_eq!(sim.finished[0].after, "ab");
 
-        // A key that arrived while the read ran: it may already show.
-        let mut sim = Sim::new();
-        sim.signal(Signal::Caret);
-        sim.answer(ReadKind::Settle, read(FIELD, "\u{2038}"));
-        sim.type_chars("ab");
-        while sim.tick(Duration::from_millis(25)) != Some(ReadKind::Pause) {}
-        sim.type_char_unpolled('c');
-        let finished = sim.tracker.read_done(
-            ReadKind::Pause,
-            read(FIELD, "abc\u{2038}"),
-            sim.counts,
-            sim.now,
-        );
-        assert!(finished.is_empty());
-        sim.type_chars("d");
-        sim.signal(Signal::Enter);
-        sim.answer(ReadKind::Enter, read(FIELD, ""));
-        assert_eq!(sim.finished[0].after, "abc");
-        assert_eq!(sim.finished[0].detail.keys_added, 0);
+        // A key that arrived while the read ran: added unless it shows.
+        for (shown, added) in [("abc", 1), ("ab", 2)] {
+            let mut sim = Sim::new();
+            sim.signal(Signal::Caret);
+            sim.answer(ReadKind::Settle, read(FIELD, "\u{2038}"));
+            sim.type_chars("ab");
+            while sim.tick(Duration::from_millis(25)) != Some(ReadKind::Pause) {}
+            sim.type_char_unpolled('c');
+            let finished = sim.tracker.read_done(
+                ReadKind::Pause,
+                read(FIELD, &format!("{shown}\u{2038}")),
+                sim.counts,
+                sim.now,
+            );
+            assert!(finished.is_empty());
+            sim.type_chars("d");
+            sim.signal(Signal::Enter);
+            sim.answer(ReadKind::Enter, read(FIELD, ""));
+            assert_eq!(sim.finished[0].after, "abcd");
+            assert_eq!(sim.finished[0].detail.keys_added, added);
+        }
     }
 
     #[test]
@@ -2277,7 +2429,7 @@ mod tests {
         sim.answer(ReadKind::Pause, read(FIELD, "\nz\u{2038}"));
         sim.tick(IDLE_END);
         assert_eq!(sim.finished.len(), 1);
-        assert_eq!(sim.finished[0].after, "\nz");
+        assert_eq!(sim.finished[0].after, "z");
         assert!(sim.tracker.take_lost().is_empty());
     }
 
@@ -2362,6 +2514,104 @@ mod tests {
         assert_eq!(aligned(&b, &a), (&b[..], &a[..]));
         let (b, a) = (lines("abc\nab"), lines("ab\nab"));
         assert_eq!(aligned(&b, &a), (&b[..], &a[..]));
+        // Caret moved up by a Backspace that also edited the line it joined:
+        // lined up by that line, edited.
+        let (b, a) = (
+            lines("calculated as the minimum of\u{201D}\n"),
+            lines("Heading\ncalculated as the minimum of:"),
+        );
+        assert_eq!(aligned(&b, &a), (&b[..], &a[1..]));
+        // A line edited a lot, or two lines like it: left as read.
+        let (b, a) = (lines("short one\n"), lines("Heading\nshort two"));
+        assert_eq!(aligned(&b, &a), (&b[..], &a[..]));
+        let (b, a) = (
+            lines("the first total was\n"),
+            lines("the first total is\nthe first total was!"),
+        );
+        assert_eq!(aligned(&b, &a), (&b[..], &a[..]));
+        // Only an edited "before" first line lines them up: an "after" first
+        // line like a later "before" line (similar code lines) does not.
+        let (b, a) = (
+            lines("intro line here\n    total += item.count;"),
+            lines("    total += item.price;\nx"),
+        );
+        assert_eq!(aligned(&b, &a), (&b[..], &a[..]));
+    }
+
+    #[test]
+    fn a_line_edited_in_one_place_is_recognised() {
+        assert!(edited_from(
+            "calculated as the minimum of:",
+            "calculated as the minimum of\u{201D}"
+        ));
+        assert!(edited_from("Hello there world", "Hello world"));
+        assert!(!edited_from("short one", "short two"));
+        assert!(!edited_from("Average litres", "The optimal litres"));
+    }
+
+    #[test]
+    fn an_edit_without_a_before_keeps_only_its_carets_paragraph() {
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.signal(Signal::Edit); // typed within the settle delay
+        sim.tick(Duration::from_millis(25));
+        sim.answer(
+            ReadKind::Pause,
+            read(
+                FIELD,
+                "untouched above\nfirst line\u{2028}soft x\u{2038} rest\nbelow",
+            ),
+        );
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        let edit = &sim.finished[0];
+        assert_eq!(edit.before, None);
+        assert_eq!(edit.after, "first line\nsoft x rest");
+
+        // The bounds cut the caret's paragraph off: nothing of the one
+        // before is stored.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.signal(Signal::Edit);
+        sim.tick(Duration::from_millis(25));
+        let above = "row\u{2028}".repeat(MAX_READ_LINES + 5);
+        sim.answer(ReadKind::Pause, read(FIELD, &format!("{above}\nx\u{2038}")));
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        assert!(sim.finished.is_empty());
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_visible_stores_nothing() {
+        // A space typed on a blank line: nothing visible before or after.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "text\n\u{2038}"));
+        sim.type_keys(1);
+        sim.answer(ReadKind::Pause, read(FIELD, "text\n \u{2038}"));
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        assert!(sim.finished.is_empty());
+
+        // A blank line removed.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "text\n\u{2038}"));
+        sim.type_keys(1);
+        sim.answer(ReadKind::Pause, read(FIELD, "text\u{2038}"));
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        assert!(sim.finished.is_empty());
+
+        // No "before" and only blanks read.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.signal(Signal::Edit);
+        sim.tick(Duration::from_millis(25));
+        sim.answer(ReadKind::Pause, read(FIELD, " \u{2038}"));
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        assert!(sim.finished.is_empty());
     }
 
     #[test]
