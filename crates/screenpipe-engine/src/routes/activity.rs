@@ -453,3 +453,118 @@ pub(crate) async fn activity_ui_events_handler(
             .collect(),
     }))
 }
+
+// ── 7. GET /activity/timeline ─────────────────────────────────────────────
+
+const MAX_TIMELINE_LIMIT: u32 = 1000;
+
+fn default_timeline_limit() -> u32 {
+    200
+}
+
+#[derive(OaSchema, Deserialize)]
+pub(crate) struct ActivityTimelineQuery {
+    #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
+    pub start: DateTime<Utc>,
+    #[serde(deserialize_with = "super::time::deserialize_flexible_datetime")]
+    pub end: DateTime<Utc>,
+    /// Maximum entries (default 200, max 1000).
+    #[serde(default = "default_timeline_limit")]
+    pub limit: u32,
+    /// Continuation cursor: the previous response's `next_after`. Repeat the
+    /// same `start`/`end` with it; each page covers the stored events from
+    /// `after` up to the next cursor.
+    #[serde(
+        default,
+        deserialize_with = "super::time::deserialize_flexible_datetime_option"
+    )]
+    pub after: Option<DateTime<Utc>>,
+}
+
+#[derive(OaSchema, Serialize)]
+pub(crate) struct ActivityTimelineResponse {
+    pub entries: Vec<screenpipe_db::activity_timeline::TimelineEntry>,
+    /// Pass as `after` to fetch the next page; null when the range is complete.
+    pub next_after: Option<DateTime<Utc>>,
+}
+
+#[oasgen]
+pub(crate) async fn activity_timeline_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ActivityTimelineQuery>,
+) -> Result<JsonResponse<ActivityTimelineResponse>, (StatusCode, JsonResponse<Value>)> {
+    if query.end <= query.start {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            JsonResponse(json!({"error": "end must be after start"})),
+        ));
+    }
+
+    let limit = query.limit.clamp(1, MAX_TIMELINE_LIMIT) as usize;
+
+    // Entries carry stored input text — never log them, only the error path.
+    let page = state
+        .db
+        .get_activity_timeline(query.start, query.end, query.after, limit)
+        .await
+        .map_err(|e| {
+            error!("failed to get activity timeline: {}", e);
+            internal_error(e)
+        })?;
+
+    Ok(JsonResponse(ActivityTimelineResponse {
+        entries: page.entries,
+        next_after: page.next_after,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_query_defaults_and_cursor() {
+        let uri = "/activity/timeline?start=2026-03-01T09%3A00%3A00Z&end=2026-03-01T11%3A00%3A00Z"
+            .parse()
+            .unwrap();
+        let Query(q) = Query::<ActivityTimelineQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.limit, 200);
+        assert_eq!(q.after, None);
+
+        let uri = "/activity/timeline?start=2026-03-01T09%3A00%3A00Z&end=2026-03-01T11%3A00%3A00Z&limit=5&after=2026-03-01T10%3A00%3A04.250Z"
+            .parse()
+            .unwrap();
+        let Query(q) = Query::<ActivityTimelineQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.limit, 5);
+        assert_eq!(
+            q.after.map(|a| a.to_rfc3339()),
+            Some("2026-03-01T10:00:04.250+00:00".to_string())
+        );
+    }
+
+    #[test]
+    fn timeline_response_serializes_kind_as_snake_case() {
+        use screenpipe_db::activity_timeline::{TimelineEntry, TimelineKind};
+        let at = DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let body = serde_json::to_value(ActivityTimelineResponse {
+            entries: vec![TimelineEntry {
+                kind: TimelineKind::WindowFocus,
+                start: at,
+                end: at,
+                app: Some("a.exe".into()),
+                title: None,
+                element_role: None,
+                element_name: None,
+                text: None,
+                count: 1,
+            }],
+            next_after: None,
+        })
+        .unwrap();
+        assert_eq!(body["entries"][0]["kind"], "window_focus");
+        assert!(body["entries"][0]["title"].is_null());
+        assert!(body["next_after"].is_null());
+    }
+}

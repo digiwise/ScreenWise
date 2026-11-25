@@ -31,16 +31,21 @@ use zerocopy::AsBytes;
 use futures::future::try_join_all;
 
 use crate::{
-    text_similarity::is_similar_transcription, ActivityCoverage, AppFrameCount, AppMatchCount,
-    AppWindowUsage, AudioChunkProcessingSnapshot, AudioChunksResponse, AudioDevice, AudioEntry,
-    AudioResult, AudioResultRaw, ChunkOutcome, ContentType, DayMatchCount, DeviceType, DomainCount,
-    Element, ElementRow, ElementSource, FrameData, FrameRow, FrameRowLight, FrameWindowData,
-    InsertUiEvent, MeetingRecord, MeetingTranscriptSegment, MemoryRecord, NearbyFrame,
-    NewDiarizationSegment, OCREntry, OCRResult, OCRResultRaw, OcrEngine, OcrTextBlock, Order,
-    ReplacementAudioTranscription, SearchFacets, SearchMatch, SearchMatchGroup, SearchResult,
-    Speaker, TagContentType, TaggedFrame, TextBounds, TextPosition, TextSnippetPage,
-    TextSnippetRow, TextSnippetSource, TimeSeriesChunk, UiContent, UiEventRecord, UiEventRow,
-    UiEventSummary, UrlMatchCount, VideoMetadata, VisionTagCount, MAX_TRANSCRIPTION_ATTEMPTS,
+    activity_timeline::{
+        page_timeline_read, timeline_read_from, timeline_read_sql, timeline_row_cap, TimelinePage,
+        TimelineReadRow,
+    },
+    text_similarity::is_similar_transcription,
+    ActivityCoverage, AppFrameCount, AppMatchCount, AppWindowUsage, AudioChunkProcessingSnapshot,
+    AudioChunksResponse, AudioDevice, AudioEntry, AudioResult, AudioResultRaw, ChunkOutcome,
+    ContentType, DayMatchCount, DeviceType, DomainCount, Element, ElementRow, ElementSource,
+    FrameData, FrameRow, FrameRowLight, FrameWindowData, InsertUiEvent, MeetingRecord,
+    MeetingTranscriptSegment, MemoryRecord, NearbyFrame, NewDiarizationSegment, OCREntry,
+    OCRResult, OCRResultRaw, OcrEngine, OcrTextBlock, Order, ReplacementAudioTranscription,
+    SearchFacets, SearchMatch, SearchMatchGroup, SearchResult, Speaker, TagContentType,
+    TaggedFrame, TextBounds, TextPosition, TextSnippetPage, TextSnippetRow, TextSnippetSource,
+    TimeSeriesChunk, UiContent, UiEventRecord, UiEventRow, UiEventSummary, UrlMatchCount,
+    VideoMetadata, VisionTagCount, MAX_TRANSCRIPTION_ATTEMPTS,
 };
 
 /// Time window (in seconds) to check for similar transcriptions across devices.
@@ -6861,6 +6866,44 @@ impl DatabaseManager {
             .await
     }
 
+    /// Merged activity timeline for `[start, end]` (inclusive). Reads
+    /// `ui_events` rows (no `move`/`scroll`) and leaves merging and paging to
+    /// `activity_timeline`; see that module for the rules.
+    ///
+    /// `after` is the previous page's `next_after`. Each call reads at most
+    /// [`timeline_row_cap`] rows for `limit` (never more than
+    /// [`crate::activity_timeline::TIMELINE_MAX_RAW_ROWS`]) plus the rest of
+    /// the last instant read;
+    /// `limit` bounds the entries.
+    pub async fn get_activity_timeline(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        after: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<TimelinePage, sqlx::Error> {
+        self.read_activity_timeline(start, end, after, limit, timeline_row_cap(limit))
+            .await
+    }
+
+    /// [`Self::get_activity_timeline`] with the row cap as a parameter.
+    async fn read_activity_timeline(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        after: Option<DateTime<Utc>>,
+        limit: usize,
+        cap: usize,
+    ) -> Result<TimelinePage, sqlx::Error> {
+        let read: Vec<TimelineReadRow> = sqlx::query_as(&timeline_read_sql())
+            .bind(timeline_read_from(start, after))
+            .bind(end)
+            .bind(cap.max(1) as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(page_timeline_read(read, limit))
+    }
+
     /// Vision tags that are actually applied to at least one frame, with
     /// their frame counts, descending. Fixes the bug where the search
     /// modal's equivalent client SQL had no `LIMIT`, so `validate_raw_sql`
@@ -12333,6 +12376,205 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exact.len(), 1);
+    }
+
+    /// One synthetic `ui_events` row, inserted with a bound timestamp as the
+    /// recorder writes it: (offset ms, event_type, app, title, role, name, text).
+    type TimelineTestRow = (
+        i64,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    async fn insert_timeline_rows(
+        db: &DatabaseManager,
+        base: DateTime<Utc>,
+        rows: &[TimelineTestRow],
+    ) {
+        for &(ms, ty, app, title, role, name, text) in rows {
+            sqlx::query(
+                "INSERT INTO ui_events (timestamp, event_type, app_name, window_title, \
+                 element_role, element_name, text_content) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(base + chrono::Duration::milliseconds(ms))
+            .bind(ty)
+            .bind(app)
+            .bind(title)
+            .bind(role)
+            .bind(name)
+            .bind(text)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn timeline_base() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn get_activity_timeline_merges_synthetic_rows_and_pages() {
+        use crate::activity_timeline::TimelineKind as K;
+        let db = test_database().await;
+        let base = timeline_base();
+        let term = Some("term.exe");
+        // Shapes as stored: app_switch keeps the app in text_content,
+        // window_focus the title, key rows no text, notices no app.
+        insert_timeline_rows(
+            &db,
+            base,
+            &[
+                (0, "app_switch", term, None, None, None, term),
+                (
+                    1_000,
+                    "window_focus",
+                    term,
+                    Some("X"),
+                    None,
+                    None,
+                    Some("X"),
+                ),
+                (2_000, "move", term, None, None, None, None),
+                (3_000, "click", term, None, Some("Tab"), Some("Y"), None),
+                (4_000, "key", term, None, None, None, None),
+                (4_000, "text", term, None, None, None, Some("ab")),
+                (5_000, "key", term, None, None, None, None),
+                (5_000, "text", term, None, None, None, Some("c")),
+                (
+                    540_000,
+                    "privacy_notice",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("{}"),
+                ),
+            ],
+        )
+        .await;
+        let start = base - chrono::Duration::hours(1);
+        let end = base + chrono::Duration::hours(1);
+
+        let page = db
+            .get_activity_timeline(start, end, None, 100)
+            .await
+            .unwrap();
+        let kinds: Vec<_> = page.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [K::AppSwitch, K::Click, K::Typing, K::PrivacyNotice]);
+        assert_eq!(page.entries[0].title.as_deref(), Some("X"));
+        assert_eq!(page.entries[0].text, None);
+        assert_eq!(page.entries[1].element_role.as_deref(), Some("Tab"));
+        assert_eq!(page.entries[2].text.as_deref(), Some("abc"));
+        assert_eq!(page.entries[2].count, 4);
+        assert_eq!(page.entries[3].app, None);
+        assert_eq!(page.next_after, None);
+
+        let first = db.get_activity_timeline(start, end, None, 2).await.unwrap();
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(first.next_after, Some(base + chrono::Duration::seconds(4)));
+        let rest = db
+            .get_activity_timeline(start, end, first.next_after, 2)
+            .await
+            .unwrap();
+        let kinds: Vec<_> = rest.entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [K::Typing, K::PrivacyNotice]);
+        assert_eq!(rest.next_after, None);
+
+        // A cursor before `start` reads from `start`; one past `end` is empty.
+        let early = db
+            .get_activity_timeline(start, end, Some(start - chrono::Duration::days(1)), 100)
+            .await
+            .unwrap();
+        assert_eq!(early, page);
+        let late = db
+            .get_activity_timeline(start, end, Some(end + chrono::Duration::seconds(1)), 100)
+            .await
+            .unwrap();
+        assert!(late.entries.is_empty());
+        assert_eq!(late.next_after, None);
+    }
+
+    #[tokio::test]
+    async fn activity_timeline_capped_reads_never_split_an_instant() {
+        use crate::activity_timeline::TimelineKind as K;
+        let db = test_database().await;
+        let base = timeline_base();
+        let (a, b) = (Some("a.exe"), Some("b.exe"));
+        // Labelled clicks never merge, so every row is one entry. Rows 2 and
+        // 3 share an instant and row 2 is a titleless focus, so a cap of 3
+        // ends the first read inside that instant.
+        insert_timeline_rows(
+            &db,
+            base,
+            &[
+                (0, "click", a, None, Some("Button"), Some("c0"), None),
+                (1_000, "click", b, None, Some("Button"), Some("c1"), None),
+                (2_000, "window_focus", a, None, None, None, a),
+                (2_000, "click", b, None, Some("Button"), Some("c3"), None),
+                (3_000, "click", a, None, Some("Button"), Some("c4"), None),
+                (4_000, "privacy_notice", None, None, None, None, Some("{}")),
+                (4_000, "privacy_notice", None, None, None, None, Some("{}")),
+                (5_000, "click", b, None, Some("Button"), Some("c7"), None),
+            ],
+        )
+        .await;
+        let start = base;
+        let end = base + chrono::Duration::seconds(10);
+        let expected = vec![
+            (K::Click, Some("c0")),
+            (K::Click, Some("c1")),
+            (K::WindowFocus, None),
+            (K::Click, Some("c3")),
+            (K::Click, Some("c4")),
+            (K::PrivacyNotice, None),
+            (K::PrivacyNotice, None),
+            (K::Click, Some("c7")),
+        ];
+
+        // cap 3, generous limit: the first read takes the whole instant at +2 s.
+        let first = db
+            .read_activity_timeline(start, end, None, 100, 3)
+            .await
+            .unwrap();
+        assert_eq!(first.entries.len(), 4);
+        assert_eq!(first.entries[2].kind, K::WindowFocus);
+        assert_eq!(first.entries[2].title, None);
+        assert_eq!(first.next_after, Some(base + chrono::Duration::seconds(3)));
+
+        for cap in 1..=9 {
+            for limit in 1..=9 {
+                let mut got = Vec::new();
+                let mut after = None;
+                for _ in 0..=expected.len() {
+                    let page = db
+                        .read_activity_timeline(start, end, after, limit, cap)
+                        .await
+                        .unwrap();
+                    got.extend(
+                        page.entries
+                            .iter()
+                            .map(|e| (e.kind, e.element_name.clone())),
+                    );
+                    if let (Some(prev), Some(next)) = (after, page.next_after) {
+                        assert!(next > prev, "cap {cap} limit {limit}: cursor must advance");
+                    }
+                    after = page.next_after;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(after, None, "cap {cap} limit {limit}: paging must end");
+                let got: Vec<_> = got.iter().map(|(k, n)| (*k, n.as_deref())).collect();
+                assert_eq!(got, expected, "cap {cap} limit {limit}");
+            }
+        }
     }
 
     #[tokio::test]

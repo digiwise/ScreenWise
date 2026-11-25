@@ -16,7 +16,8 @@ use crate::{
     routes::{
         activity::{
             activity_app_windows_handler, activity_apps_handler, activity_coverage_handler,
-            activity_domains_handler, activity_text_snippets_handler, activity_ui_events_handler,
+            activity_domains_handler, activity_text_snippets_handler, activity_timeline_handler,
+            activity_ui_events_handler,
         },
         activity_summary::get_activity_summary,
         audio::{
@@ -626,6 +627,7 @@ impl SCServer {
             .get("/activity/domains", activity_domains_handler)
             .get("/activity/text-snippets", activity_text_snippets_handler)
             .get("/activity/ui-events", activity_ui_events_handler)
+            .get("/activity/timeline", activity_timeline_handler)
             .get("/tags/vision", list_vision_tags_handler)
             .get("/tags/vision/frames", list_frames_with_vision_tags_handler)
             .get("/search/facets", search_facets_handler)

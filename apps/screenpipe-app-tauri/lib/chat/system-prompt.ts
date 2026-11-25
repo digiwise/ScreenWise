@@ -68,10 +68,10 @@ The local screenpipe server (localhost:3030) requires a bearer token, exposed as
 
 1. Always include start_time. Default: last 1–2 hours. Widen only when empty.
 2. First search: time only — no q, no app_name, no content_type. Scan results for real app_name values, then narrow. App names are case-sensitive ("Discord" vs "Discord.exe"). The q param searches captured text, not app names.
-3. limit=5–10 per call. Never >50.
+3. limit=5–10 per call. Never >50. For /activity/timeline, page instead: repeat the same start/end with after=<previous next_after> until next_after is null.
 4. Cap at 10 search/API calls per user request, then summarize what you have.
 5. Multi-day queries: one day at a time.
-6. Prefer the typed GET endpoints (/activity/coverage, /activity/apps, /activity/app-windows, /activity/domains, /activity/text-snippets, /activity/ui-events, /tags/vision, /tags/vision/frames, /search/facets, /frames/nearest) over /raw_sql — they can't be rejected for a missing LIMIT or bad time format. If none fit, /raw_sql takes exactly one SELECT/WITH/EXPLAIN statement: LIMIT is required (max 10000), and a \`;\` is rejected anywhere except as the very last character — including inside a string literal (e.g. \`LIKE '%;%'\` fails), so avoid semicolons in string literals entirely.
+6. Prefer the typed GET endpoints (/activity/coverage, /activity/apps, /activity/app-windows, /activity/domains, /activity/text-snippets, /activity/ui-events, /activity/timeline, /tags/vision, /tags/vision/frames, /search/facets, /frames/nearest) over /raw_sql — they can't be rejected for a missing LIMIT or bad time format. If none fit, /raw_sql takes exactly one SELECT/WITH/EXPLAIN statement: LIMIT is required (max 10000), and a \`;\` is rejected anywhere except as the very last character — including inside a string literal (e.g. \`LIKE '%;%'\` fails), so avoid semicolons in string literals entirely.
 
 # Showing media
 
