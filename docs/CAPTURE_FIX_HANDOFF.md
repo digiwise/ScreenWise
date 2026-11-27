@@ -50,6 +50,9 @@ poll gaps while retaining sustained transitions; actual admission, samples,
 privacy checks, VAD and availability watchdogs are not delayed. Stops,
 no-callbacks, degradations, redactions, unlocks and concrete privacy failures
 retain immediate transition reporting. There is no global event-rate cap.
+Since 2026-11-27 transient input rejections, window-policy churn and
+partial-redaction closes are also debounced; see
+[notice churn debounce](CAPTURE_EVENT_FLAP_FIX.md#notice-churn-debounce-2026-11-27).
 
 The [per-gate state/reason-code table](CAPTURE_EVENT_FLAP_FIX.md#expected-post-deployment-checks)
 is the client checklist. In a quiet ten-minute window, expect a handful of

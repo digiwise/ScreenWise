@@ -6968,6 +6968,17 @@ fn capture_diagnostic_repeated_uia_failure_only_recovers_after_final_success() {
                 .reasons
                 .contains(&CaptureReason::AccessibilityPrivacyUnverified)
     ));
+    // A single successful frame is window churn; recovery is published only
+    // once success persists past the one-second notice dwell.
+    report_windows_privacy(monitor, &WindowsCapturePrivacy::default());
+    assert_eq!(
+        drain()
+            .into_iter()
+            .filter(|event| event.scope == scope)
+            .count(),
+        0
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
     report_windows_privacy(monitor, &WindowsCapturePrivacy::default());
     let notices = drain()
         .into_iter()

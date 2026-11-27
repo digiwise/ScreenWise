@@ -473,20 +473,102 @@ impl CaptureDiagnostic {
 }
 type Key = (CaptureChannel, DiagnosticSource, CaptureScope);
 // Diagnostic history only: capture permits, live observations, samples and
-// watchdogs remain immediate. One second spans many audio buffers/UIA polls.
+// watchdogs remain immediate. One second spans many audio buffers/UIA polls;
+// for per-frame window policy it absorbs a state seen in a single frame.
 const NOISY_DIAGNOSTIC_DWELL_MS: u64 = 1_000;
+// A partial-redaction interval stays open while redacted frames recur and
+// closes once none was seen for this long after the first clean frame. Two
+// default idle-capture periods (30 s), so one clean idle frame between
+// redacted ones does not close it. Routine window churn in between does not
+// restart the wait, and the close keeps the first clean frame as its onset.
+const REDACTION_CLOSE_DWELL_MS: u64 = 60_000;
+
+/// How long a changed state must hold before history publishes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dwell {
+    /// The same state must be observed throughout; any other observation
+    /// (including the published state) restarts the wait.
+    Steady(u64),
+    /// Transient input suppression from the published open gate, held as a
+    /// [`SuppressionSpan`] until the live record has held it this long.
+    Recurring(u64),
+    /// Partial-redaction close or narrowing: Steady, held in its own slot.
+    Closing(u64),
+}
+
+/// A held Steady or Closing change.
+struct Candidate {
+    first: CaptureDiagnostic,
+    started: u64,
+}
+
+/// A held transient input suppression (`Dwell::Recurring`) as the live record
+/// holds it. Each observation's state lasts until the next observation on the
+/// key, also across an observation gap (a stalled probe). An admitted gap
+/// between rejections belongs to the span while it is shorter than the dwell.
+struct SuppressionSpan {
+    /// The first rejection's `since_ms`: the span's live onset.
+    onset_since_ms: u64,
+    onset_tick: u64,
+    /// The latest rejection observed in the span.
+    latest: CaptureDiagnostic,
+    /// The first admitted observation after `latest`, while admission holds.
+    admitted_since: Option<u64>,
+    dwell: u64,
+}
+
+impl SuppressionSpan {
+    fn open(event: &CaptureDiagnostic, dwell: u64, tick_ms: u64) -> Self {
+        Self {
+            onset_since_ms: event.since_ms,
+            onset_tick: tick_ms,
+            latest: event.clone(),
+            admitted_since: None,
+            dwell,
+        }
+    }
+
+    /// The span persisted, still suppressed, across any observation gap up to
+    /// `tick_ms` and has lasted the dwell: the live record held it that long.
+    fn qualifies(&self, tick_ms: u64) -> bool {
+        self.admitted_since.is_none() && tick_ms.saturating_sub(self.onset_tick) >= self.dwell
+    }
+
+    /// Admission has held for the dwell since the latest rejection, so the
+    /// span ended without qualifying.
+    fn lapsed(&self, tick_ms: u64) -> bool {
+        self.admitted_since
+            .is_some_and(|since| tick_ms.saturating_sub(since) >= self.dwell)
+    }
+
+    /// The published row carries the latest rejection's reasons (the state
+    /// the live record held last), the span's onset as `since_ms` and the
+    /// confirming observation's time as `observed_at_ms`.
+    fn row(self, confirming: &CaptureDiagnostic) -> CaptureDiagnostic {
+        let mut row = self.latest;
+        row.since_ms = self.onset_since_ms;
+        row.observed_at_ms = confirming.observed_at_ms;
+        row
+    }
+}
 
 #[derive(Default)]
 struct DiagnosticTransition {
     published: Option<CaptureDiagnostic>,
-    candidate: Option<(CaptureDiagnostic, u64)>,
+    candidate: Option<Candidate>,
+    /// The partial-redaction close/narrowing, held apart from `candidate` so
+    /// a routine window excursion neither restarts nor hides behind it.
+    closing: Option<Candidate>,
+    /// Exists only while the published state is the input open gate.
+    span: Option<SuppressionSpan>,
+    /// Tick of the latest observation on this key, to recognise a stall.
+    last_tick: Option<u64>,
 }
 
+/// `excluded_apps` is attribution kept in the live state; a changed app list
+/// alone is not a new privacy state and does not start a history interval.
 fn same_state(a: &CaptureDiagnostic, b: &CaptureDiagnostic) -> bool {
-    a.condition == b.condition
-        && a.reasons == b.reasons
-        && a.rules == b.rules
-        && a.excluded_apps == b.excluded_apps
+    a.condition == b.condition && a.reasons == b.reasons && a.rules == b.rules
 }
 
 fn noisy_key(event: &CaptureDiagnostic) -> bool {
@@ -498,10 +580,16 @@ fn noisy_key(event: &CaptureDiagnostic) -> bool {
         ) | (
             CaptureChannel::Keyboard | CaptureChannel::Clipboard,
             DiagnosticSource::InputPrivacy
+        ) | (
+            _,
+            DiagnosticSource::WindowPolicy | DiagnosticSource::Redaction
         )
     )
 }
 
+/// Input-probe failures caused by polling or focus churn. Password fields,
+/// password-property failures, the closed visual gate, excluded foregrounds
+/// and worker initialisation are real pauses or failures, never listed here.
 fn transient_input_reason(reason: CaptureReason) -> bool {
     matches!(
         reason,
@@ -510,63 +598,250 @@ fn transient_input_reason(reason: CaptureReason) -> bool {
             | CaptureReason::InputGenerationChanged
             | CaptureReason::InputFocusChanged
             | CaptureReason::InputWorkerContended
+            | CaptureReason::InputNativeFocusUnavailable
+            | CaptureReason::InputFocusOwnershipFailed
+            | CaptureReason::InputFocusVerificationFailed
+            | CaptureReason::InputFocusedElementFailed
     )
 }
 
+/// Window-policy states that follow ordinary window switching: the open gate,
+/// background-only cropping (including background windows outside an include
+/// filter) and fail-closed foreground/focus churn. Excluded, private or
+/// not-included foregrounds, DRM/content screening, UIA and capture failures
+/// are absent, so they (and any mix with them) publish at once.
+fn routine_window_state(event: &CaptureDiagnostic) -> bool {
+    if event.source != DiagnosticSource::WindowPolicy || event.reasons.is_empty() {
+        return false;
+    }
+    match event.condition {
+        CaptureCondition::Admitted => event.reasons == [CaptureReason::GateOpen],
+        CaptureCondition::ActiveWindowOnly => event.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                CaptureReason::ExcludedBackground
+                    | CaptureReason::MaximisedWindowOnly
+                    | CaptureReason::OutsideIncludeFilter
+            )
+        }),
+        CaptureCondition::Redacted | CaptureCondition::Suppressed => {
+            event.reasons.iter().all(|reason| {
+                matches!(
+                    reason,
+                    CaptureReason::ForegroundChanged
+                        | CaptureReason::ForegroundUnavailable
+                        | CaptureReason::ForegroundNotEnumerated
+                        | CaptureReason::InconsistentFocus
+                        | CaptureReason::WindowMetadataUnavailable
+                        | CaptureReason::ShellSurface
+                        | CaptureReason::MonitorInactive
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The publish decision for a change from `previous`. `None` publishes now:
+/// initial states, stops, failures and real privacy pauses are never held.
+fn transition_dwell(previous: &CaptureDiagnostic, event: &CaptureDiagnostic) -> Option<Dwell> {
+    const STEADY: Dwell = Dwell::Steady(NOISY_DIAGNOSTIC_DWELL_MS);
+    match (event.source, event.condition) {
+        (DiagnosticSource::AudioProcessing, CaptureCondition::Silent) => {
+            return (event.reasons == [CaptureReason::SilentInput]).then_some(STEADY);
+        }
+        (DiagnosticSource::AudioProcessing, CaptureCondition::Admitted) => {
+            return (event.reasons == [CaptureReason::GateOpen]
+                && previous.condition == CaptureCondition::Silent)
+                .then_some(STEADY);
+        }
+        (DiagnosticSource::InputPrivacy, CaptureCondition::Admitted) => {
+            return (event.reasons == [CaptureReason::GateOpen]
+                && previous.condition == CaptureCondition::Suppressed)
+                .then_some(STEADY);
+        }
+        // Rejections of transient cause only (focus churn, stale polls) from
+        // the open gate are held as a `SuppressionSpan`; a cause change inside
+        // a published suppression needs a steady second. Any other reason is
+        // immediate.
+        (DiagnosticSource::InputPrivacy, CaptureCondition::Suppressed) => {
+            if event.reasons.is_empty()
+                || !event.reasons.iter().copied().all(transient_input_reason)
+            {
+                return None;
+            }
+            return match previous.condition {
+                CaptureCondition::Admitted => Some(Dwell::Recurring(NOISY_DIAGNOSTIC_DWELL_MS)),
+                CaptureCondition::Suppressed
+                    if previous.reasons.iter().copied().all(transient_input_reason) =>
+                {
+                    Some(STEADY)
+                }
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+    // Reopening after a stop is reported like an initial state.
+    if previous.condition == CaptureCondition::Stopped {
+        return None;
+    }
+    // One partial-redaction interval while redacted frames recur: it closes to
+    // the open gate, or drops reasons, only after the closing dwell. An added
+    // reason (a failure, fail-open screening, another redaction) is a new
+    // finding and publishes at once; routine window churn keeps its 1 s dwell.
+    if previous.condition == CaptureCondition::PartiallyRedacted {
+        let close = event.condition == CaptureCondition::Admitted
+            && event.reasons == [CaptureReason::GateOpen];
+        let narrowed = event.condition == CaptureCondition::PartiallyRedacted
+            && event.rules == previous.rules
+            && event
+                .reasons
+                .iter()
+                .all(|reason| previous.reasons.contains(reason));
+        if close || narrowed {
+            return Some(Dwell::Closing(REDACTION_CLOSE_DWELL_MS));
+        }
+    }
+    routine_window_state(event).then_some(STEADY)
+}
+
 impl DiagnosticTransition {
-    fn observe(&mut self, mut event: CaptureDiagnostic, tick_ms: u64) -> Option<CaptureDiagnostic> {
+    /// Rows to publish, in order: a held suppression that the live record
+    /// already held for the dwell, then this observation's own change.
+    fn observe(&mut self, event: CaptureDiagnostic, tick_ms: u64) -> Vec<CaptureDiagnostic> {
+        let gap = self
+            .last_tick
+            .replace(tick_ms)
+            .map(|last| tick_ms.saturating_sub(last));
+        let mut rows = Vec::new();
+        let decision = self
+            .published
+            .as_ref()
+            .filter(|previous| !same_state(previous, &event))
+            .and_then(|previous| transition_dwell(previous, &event));
+        if let Some(Dwell::Recurring(dwell)) = decision {
+            if let Some(row) = self.reject(event, dwell, gap, tick_ms) {
+                rows.push(self.publish(row));
+            }
+            return rows;
+        }
+        // Nothing replaces or discards a held suppression before it is
+        // published if it qualifies. Only the open gate keeps it held, as an
+        // admitted gap, until admission has lasted the dwell.
+        if let Some(mut span) = self.span.take() {
+            if span.qualifies(tick_ms) {
+                rows.push(self.publish(span.row(&event)));
+            } else if self
+                .published
+                .as_ref()
+                .is_some_and(|previous| same_state(previous, &event))
+                && !span.lapsed(tick_ms)
+            {
+                span.admitted_since.get_or_insert(tick_ms);
+                self.span = Some(span);
+            }
+        }
+        rows.extend(self.advance(event, tick_ms));
+        rows
+    }
+
+    /// A transient input rejection from the published open gate. Returns the
+    /// row to publish once the span qualifies.
+    fn reject(
+        &mut self,
+        event: CaptureDiagnostic,
+        dwell: u64,
+        gap: Option<u64>,
+        tick_ms: u64,
+    ) -> Option<CaptureDiagnostic> {
+        let span = match self.span.take().filter(|span| !span.lapsed(tick_ms)) {
+            Some(mut span) => {
+                span.latest = event.clone();
+                span.admitted_since = None;
+                span
+            }
+            // The first poll after no observation for the dwell (a stalled
+            // probe) reports the rejections of that whole gap, so it is
+            // published at once with its own live onset, never earlier.
+            None if gap.is_some_and(|gap| gap >= dwell) => return Some(event),
+            None => SuppressionSpan::open(&event, dwell, tick_ms),
+        };
+        if span.qualifies(tick_ms) {
+            return Some(span.row(&event));
+        }
+        self.span = Some(span);
+        None
+    }
+
+    /// Immediate changes and the Steady and Closing dwells.
+    fn advance(&mut self, mut event: CaptureDiagnostic, tick_ms: u64) -> Option<CaptureDiagnostic> {
         if self
             .published
             .as_ref()
             .is_some_and(|previous| same_state(previous, &event))
         {
+            // The published state recurring ends a held change; a recurring
+            // redacted frame restarts the redaction close.
             self.candidate = None;
+            self.closing = None;
             return None;
         }
-        let dwell = self.published.as_ref().is_some_and(|previous| {
-            match (event.source, event.condition) {
-                (DiagnosticSource::AudioProcessing, CaptureCondition::Silent) => {
-                    event.reasons == [CaptureReason::SilentInput]
-                }
-                (DiagnosticSource::AudioProcessing, CaptureCondition::Admitted) => {
-                    event.reasons == [CaptureReason::GateOpen]
-                        && previous.condition == CaptureCondition::Silent
-                }
-                (DiagnosticSource::InputPrivacy, CaptureCondition::Admitted) => {
-                    event.reasons == [CaptureReason::GateOpen]
-                        && previous.condition == CaptureCondition::Suppressed
-                }
-                // First rejection is immediate; sustained changes of transient
-                // cause are reported, but per-poll reason oscillation is not.
-                (DiagnosticSource::InputPrivacy, CaptureCondition::Suppressed) => {
-                    previous.condition == CaptureCondition::Suppressed
-                        && !event.reasons.is_empty()
-                        && event.reasons.iter().copied().all(transient_input_reason)
-                        && previous.reasons.iter().copied().all(transient_input_reason)
-                }
-                _ => false,
+        let held = match self
+            .published
+            .as_ref()
+            .and_then(|previous| transition_dwell(previous, &event))
+        {
+            None => false,
+            Some(Dwell::Closing(required)) => {
+                // A clean or narrowed frame ends any routine excursion.
+                self.candidate = None;
+                hold(&mut self.closing, &mut event, required, tick_ms)
             }
-        });
-        if dwell {
-            match &self.candidate {
-                Some((candidate, started))
-                    if same_state(candidate, &event) && tick_ms >= *started =>
-                {
-                    if tick_ms - started < NOISY_DIAGNOSTIC_DWELL_MS {
-                        return None;
-                    }
-                    event.since_ms = candidate.since_ms;
-                }
-                _ => {
-                    self.candidate = Some((event, tick_ms));
-                    return None;
-                }
+            // `observe` routes Recurring to the span before this point.
+            Some(Dwell::Steady(required) | Dwell::Recurring(required)) => {
+                hold(&mut self.candidate, &mut event, required, tick_ms)
             }
+        };
+        if held {
+            return None;
         }
+        Some(self.publish(event))
+    }
+
+    fn publish(&mut self, mut event: CaptureDiagnostic) -> CaptureDiagnostic {
         event.previous_since_ms = self.published.as_ref().map(|previous| previous.since_ms);
         self.candidate = None;
+        self.closing = None;
+        self.span = None;
         self.published = Some(event.clone());
-        Some(event)
+        event
+    }
+}
+
+/// Advances one held Steady or Closing change; true while it is still held.
+/// On confirmation `event` carries the held change's first onset.
+fn hold(
+    slot: &mut Option<Candidate>,
+    event: &mut CaptureDiagnostic,
+    required: u64,
+    tick_ms: u64,
+) -> bool {
+    match slot {
+        Some(candidate) if tick_ms >= candidate.started && same_state(&candidate.first, event) => {
+            if tick_ms - candidate.started < required {
+                return true;
+            }
+            event.since_ms = candidate.first.since_ms;
+            false
+        }
+        _ => {
+            *slot = Some(Candidate {
+                first: event.clone(),
+                started: tick_ms,
+            });
+            true
+        }
     }
 }
 
@@ -722,23 +997,25 @@ impl Diagnostics {
             return self.delivery_notices();
         }
         self.current.insert(key, event.clone());
-        if noisy_key(&event) {
-            let Some(published) = self
-                .transitions
+        let rows = if noisy_key(&event) {
+            self.transitions
                 .entry(key)
                 .or_default()
                 .observe(event, tick_ms)
-            else {
-                return Vec::new();
-            };
-            event = published;
+        } else {
+            vec![event]
+        };
+        if rows.is_empty() {
+            return Vec::new();
         }
-        if self.pending.len() >= 4096 {
-            self.dropped_observations = self.dropped_observations.saturating_add(1);
-            DEGRADED.store(true, Ordering::Relaxed);
-            return self.delivery_notices();
+        for row in rows {
+            if self.pending.len() >= 4096 {
+                self.dropped_observations = self.dropped_observations.saturating_add(1);
+                DEGRADED.store(true, Ordering::Relaxed);
+            } else {
+                self.pending.push_back(row);
+            }
         }
-        self.pending.push_back(event);
         self.delivery_notices()
     }
 }
@@ -1308,6 +1585,1161 @@ mod tests {
             1_020,
         );
         assert_eq!(diagnostics.pending.len(), 4);
+    }
+
+    fn multi_reason_event(
+        channel: CaptureChannel,
+        source: DiagnosticSource,
+        scope: CaptureScope,
+        condition: CaptureCondition,
+        reasons: &[CaptureReason],
+        at: u64,
+    ) -> CaptureDiagnostic {
+        let mut event = simulated_event(channel, source, scope, condition, reasons[0], at);
+        event.reasons = reasons.to_vec();
+        event
+    }
+
+    #[test]
+    fn focus_churn_bursts_are_absorbed_and_sustained_focus_failure_publishes() {
+        const FOCUS_REASONS: [CaptureReason; 4] = [
+            CaptureReason::InputNativeFocusUnavailable,
+            CaptureReason::InputFocusOwnershipFailed,
+            CaptureReason::InputFocusVerificationFailed,
+            CaptureReason::InputFocusedElementFailed,
+        ];
+        for reason in FOCUS_REASONS {
+            for channel in [CaptureChannel::Keyboard, CaptureChannel::Clipboard] {
+                let mut diagnostics = Diagnostics::default();
+                let input = |condition, reason, at| {
+                    simulated_event(
+                        channel,
+                        DiagnosticSource::InputPrivacy,
+                        CaptureScope::Global,
+                        condition,
+                        reason,
+                        at,
+                    )
+                };
+                let open = |at| input(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+                diagnostics.observe_at(open(0), 0);
+                // A focus change: brief failed probes inside one second.
+                for at in (100..900).step_by(50) {
+                    let event = if at % 100 == 0 {
+                        input(CaptureCondition::Suppressed, reason, at)
+                    } else {
+                        open(at)
+                    };
+                    diagnostics.observe_at(event, at);
+                }
+                for at in (900..5_000).step_by(50) {
+                    diagnostics.observe_at(open(at), at);
+                }
+                assert_eq!(diagnostics.pending.len(), 1, "{reason:?} burst published");
+                // A sustained failure publishes once, with its first onset.
+                for at in (5_000..=6_000).step_by(10) {
+                    diagnostics.observe_at(input(CaptureCondition::Suppressed, reason, at), at);
+                }
+                assert_eq!(diagnostics.pending.len(), 2, "{reason:?}");
+                let published = diagnostics.pending.back().unwrap();
+                assert_eq!(published.condition, CaptureCondition::Suppressed);
+                assert_eq!(published.reasons, [reason]);
+                assert_eq!(published.since_ms, 5_000);
+                assert_eq!(published.previous_since_ms, Some(0));
+                // Per-poll alternation among focus reasons is not a new state.
+                for at in (6_010..8_000).step_by(10) {
+                    let other = FOCUS_REASONS[(at / 10) as usize % FOCUS_REASONS.len()];
+                    diagnostics.observe_at(input(CaptureCondition::Suppressed, other, at), at);
+                }
+                assert_eq!(diagnostics.pending.len(), 2, "{reason:?}");
+            }
+        }
+        // Continual flapping is still reported once rather than hidden.
+        let mut diagnostics = Diagnostics::default();
+        let input = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                condition,
+                reason,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            input(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        for at in (100..=1_100).step_by(50) {
+            let event = if at % 100 == 0 {
+                input(
+                    CaptureCondition::Suppressed,
+                    CaptureReason::InputFocusOwnershipFailed,
+                    at,
+                )
+            } else {
+                input(CaptureCondition::Admitted, CaptureReason::GateOpen, at)
+            };
+            diagnostics.observe_at(event, at);
+        }
+        assert_eq!(diagnostics.pending.len(), 2);
+        assert_eq!(diagnostics.pending.back().unwrap().since_ms, 100);
+    }
+
+    #[test]
+    fn first_real_pause_is_immediate_from_admitted_state() {
+        let keyboard = |reasons: &[CaptureReason], at| {
+            multi_reason_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                CaptureCondition::Suppressed,
+                reasons,
+                at,
+            )
+        };
+        for reasons in [
+            &[CaptureReason::PasswordField][..],
+            &[CaptureReason::ExcludedForeground],
+            &[CaptureReason::InputVisualPrivacyClosed],
+            &[CaptureReason::InputPasswordPropertyFailed],
+            // A real pause mixed with focus churn is not churn.
+            &[
+                CaptureReason::InputFocusOwnershipFailed,
+                CaptureReason::PasswordField,
+            ],
+        ] {
+            let mut diagnostics = Diagnostics::default();
+            let mut open = keyboard(&[CaptureReason::GateOpen], 0);
+            open.condition = CaptureCondition::Admitted;
+            diagnostics.observe_at(open, 0);
+            diagnostics.observe_at(keyboard(reasons, 10), 10);
+            assert_eq!(diagnostics.pending.len(), 2, "{reasons:?}");
+        }
+        for (channel, condition, reason) in [
+            (
+                CaptureChannel::Screen,
+                CaptureCondition::Redacted,
+                CaptureReason::ExcludedForeground,
+            ),
+            (
+                CaptureChannel::Ocr,
+                CaptureCondition::Redacted,
+                CaptureReason::PrivateBrowsing,
+            ),
+            (
+                CaptureChannel::Accessibility,
+                CaptureCondition::Suppressed,
+                CaptureReason::ExcludedForeground,
+            ),
+            (
+                CaptureChannel::Screen,
+                CaptureCondition::ActiveWindowOnly,
+                CaptureReason::PrivateBrowsing,
+            ),
+            (
+                CaptureChannel::Screen,
+                CaptureCondition::Redacted,
+                CaptureReason::ContentScreeningBlocked,
+            ),
+        ] {
+            let mut diagnostics = Diagnostics::default();
+            let window = |condition, reason, at| {
+                simulated_event(
+                    channel,
+                    DiagnosticSource::WindowPolicy,
+                    CaptureScope::Monitor(1),
+                    condition,
+                    reason,
+                    at,
+                )
+            };
+            diagnostics.observe_at(
+                window(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+                0,
+            );
+            diagnostics.observe_at(window(condition, reason, 10), 10);
+            assert_eq!(diagnostics.pending.len(), 2, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn window_policy_flips_inside_dwell_are_absorbed() {
+        for channel in [
+            CaptureChannel::Screen,
+            CaptureChannel::Ocr,
+            CaptureChannel::Accessibility,
+        ] {
+            let mut diagnostics = Diagnostics::default();
+            let window = |condition, reason, at| {
+                simulated_event(
+                    channel,
+                    DiagnosticSource::WindowPolicy,
+                    CaptureScope::Monitor(1),
+                    condition,
+                    reason,
+                    at,
+                )
+            };
+            let open = |at| window(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+            diagnostics.observe_at(open(0), 0);
+            let churn = [
+                (
+                    CaptureCondition::ActiveWindowOnly,
+                    CaptureReason::ExcludedBackground,
+                ),
+                (CaptureCondition::Redacted, CaptureReason::ForegroundChanged),
+                (CaptureCondition::Redacted, CaptureReason::InconsistentFocus),
+                (CaptureCondition::Suppressed, CaptureReason::MonitorInactive),
+                (CaptureCondition::Redacted, CaptureReason::ShellSurface),
+            ];
+            // Each churn state lasts a single frame between admitted frames.
+            for (index, at) in (200..10_000).step_by(200).enumerate() {
+                let event = if index % 2 == 0 {
+                    let (condition, reason) = churn[(index / 2) % churn.len()];
+                    window(condition, reason, at)
+                } else {
+                    open(at)
+                };
+                diagnostics.observe_at(event, at);
+            }
+            assert_eq!(diagnostics.pending.len(), 1, "{channel:?}");
+            // Brief excursions from a held pause do not end it either.
+            let excluded = |at| {
+                window(
+                    CaptureCondition::Redacted,
+                    CaptureReason::ExcludedForeground,
+                    at,
+                )
+            };
+            diagnostics.observe_at(excluded(10_000), 10_000);
+            assert_eq!(diagnostics.pending.len(), 2);
+            diagnostics.observe_at(open(10_200), 10_200);
+            diagnostics.observe_at(excluded(10_400), 10_400);
+            assert_eq!(diagnostics.pending.len(), 2);
+            // A sustained routine state publishes once after the dwell.
+            for at in (11_000..=12_000).step_by(200) {
+                diagnostics.observe_at(open(at), at);
+            }
+            assert_eq!(diagnostics.pending.len(), 3, "{channel:?}");
+            let published = diagnostics.pending.back().unwrap();
+            assert_eq!(published.condition, CaptureCondition::Admitted);
+            assert_eq!(published.since_ms, 11_000);
+            assert_eq!(published.previous_since_ms, Some(10_000));
+        }
+    }
+
+    #[test]
+    fn alternating_redaction_keeps_one_interval_until_closing_dwell() {
+        for (channel, source) in [
+            (CaptureChannel::Accessibility, DiagnosticSource::Redaction),
+            (CaptureChannel::Ocr, DiagnosticSource::Redaction),
+            (CaptureChannel::Pointer, DiagnosticSource::Redaction),
+            (CaptureChannel::Screen, DiagnosticSource::WindowPolicy),
+        ] {
+            let mut diagnostics = Diagnostics::default();
+            let frame = |condition, reasons: &[CaptureReason], at| {
+                multi_reason_event(
+                    channel,
+                    source,
+                    CaptureScope::Monitor(1),
+                    condition,
+                    reasons,
+                    at,
+                )
+            };
+            let clean = |at| frame(CaptureCondition::Admitted, &[CaptureReason::GateOpen], at);
+            diagnostics.observe_at(clean(0), 0);
+            // Opening a redaction interval is immediate.
+            diagnostics.observe_at(
+                frame(
+                    CaptureCondition::PartiallyRedacted,
+                    &[CaptureReason::PiiTextRedaction],
+                    5_000,
+                ),
+                5_000,
+            );
+            assert_eq!(diagnostics.pending.len(), 2);
+            // Redacted frames keep recurring among clean ones. The added
+            // redaction reason is published once; dropping it again is quiet.
+            for (index, at) in (10_000..=120_000).step_by(5_000).enumerate() {
+                let event = match index % 3 {
+                    0 => clean(at),
+                    1 => frame(
+                        CaptureCondition::PartiallyRedacted,
+                        &[
+                            CaptureReason::ContentScreeningRedacted,
+                            CaptureReason::PiiTextRedaction,
+                        ],
+                        at,
+                    ),
+                    _ => frame(
+                        CaptureCondition::PartiallyRedacted,
+                        &[CaptureReason::PiiTextRedaction],
+                        at,
+                    ),
+                };
+                diagnostics.observe_at(event, at);
+            }
+            assert_eq!(diagnostics.pending.len(), 3, "{channel:?}");
+            let widened = diagnostics.pending.back().unwrap();
+            assert_eq!(
+                widened.reasons,
+                [
+                    CaptureReason::PiiTextRedaction,
+                    CaptureReason::ContentScreeningRedacted
+                ]
+            );
+            assert_eq!(widened.since_ms, 15_000);
+            // Closes only after redaction was absent for the closing dwell.
+            for at in (125_000..185_000).step_by(5_000) {
+                diagnostics.observe_at(clean(at), at);
+            }
+            assert_eq!(diagnostics.pending.len(), 3, "{channel:?}");
+            diagnostics.observe_at(clean(185_000), 185_000);
+            assert_eq!(diagnostics.pending.len(), 4, "{channel:?}");
+            let close = diagnostics.pending.back().unwrap();
+            assert_eq!(close.condition, CaptureCondition::Admitted);
+            assert_eq!(close.since_ms, 125_000);
+            assert_eq!(close.previous_since_ms, Some(15_000));
+        }
+    }
+
+    #[test]
+    fn added_reason_inside_partial_redaction_publishes_at_once() {
+        // A UIA failure on a fail-open window appears inside an open interval.
+        let mut diagnostics = Diagnostics::default();
+        let screen = |condition, reasons: &[CaptureReason], at| {
+            multi_reason_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(5),
+                condition,
+                reasons,
+                at,
+            )
+        };
+        let pii = [CaptureReason::PiiTextRedaction];
+        let failing = [
+            CaptureReason::PiiTextRedaction,
+            CaptureReason::UiaWalkTimeout,
+            CaptureReason::AccessibilityFailOpenScreened,
+        ];
+        diagnostics.observe_at(
+            screen(CaptureCondition::Admitted, &[CaptureReason::GateOpen], 0),
+            0,
+        );
+        diagnostics.observe_at(screen(CaptureCondition::PartiallyRedacted, &pii, 10), 10);
+        diagnostics.observe_at(
+            screen(CaptureCondition::PartiallyRedacted, &failing, 5_000),
+            5_000,
+        );
+        assert_eq!(diagnostics.pending.len(), 3);
+        assert!(diagnostics
+            .pending
+            .back()
+            .unwrap()
+            .reasons
+            .contains(&CaptureReason::UiaWalkTimeout));
+        // Alternating with the narrower state does not add rows per frame.
+        for at in (10_000..60_000).step_by(5_000) {
+            let reasons = if at % 10_000 == 0 {
+                &pii[..]
+            } else {
+                &failing[..]
+            };
+            diagnostics.observe_at(screen(CaptureCondition::PartiallyRedacted, reasons, at), at);
+        }
+        assert_eq!(diagnostics.pending.len(), 3);
+
+        // Pointer: a password-probe failure after a password-field redaction.
+        let mut diagnostics = Diagnostics::default();
+        let pointer = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Pointer,
+                DiagnosticSource::Redaction,
+                CaptureScope::Global,
+                condition,
+                reason,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            pointer(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        diagnostics.observe_at(
+            pointer(
+                CaptureCondition::PartiallyRedacted,
+                CaptureReason::PasswordField,
+                10,
+            ),
+            10,
+        );
+        diagnostics.observe_at(
+            pointer(
+                CaptureCondition::PartiallyRedacted,
+                CaptureReason::InputCheckUnavailable,
+                20,
+            ),
+            20,
+        );
+        assert_eq!(diagnostics.pending.len(), 3);
+        assert_eq!(
+            diagnostics.pending.back().unwrap().reasons,
+            [CaptureReason::InputCheckUnavailable]
+        );
+    }
+
+    #[test]
+    fn window_churn_after_partial_redaction_uses_the_one_second_dwell() {
+        let mut diagnostics = Diagnostics::default();
+        let screen = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(6),
+                condition,
+                reason,
+                at,
+            )
+        };
+        let redacted = |at| {
+            screen(
+                CaptureCondition::PartiallyRedacted,
+                CaptureReason::ContentScreeningRedacted,
+                at,
+            )
+        };
+        let churn = |at| {
+            screen(
+                CaptureCondition::Redacted,
+                CaptureReason::ForegroundChanged,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            screen(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        diagnostics.observe_at(redacted(10), 10);
+        // One withheld frame between redacted frames is absorbed.
+        diagnostics.observe_at(churn(500), 500);
+        diagnostics.observe_at(redacted(700), 700);
+        assert_eq!(diagnostics.pending.len(), 2);
+        // Sustained withheld frames close the interval after one second.
+        diagnostics.observe_at(churn(1_000), 1_000);
+        diagnostics.observe_at(churn(2_000), 2_000);
+        assert_eq!(diagnostics.pending.len(), 3);
+        let published = diagnostics.pending.back().unwrap();
+        assert_eq!(published.condition, CaptureCondition::Redacted);
+        assert_eq!(published.since_ms, 1_000);
+        assert_eq!(published.previous_since_ms, Some(10));
+    }
+
+    #[test]
+    fn input_window_policy_recovery_uses_the_shared_dwell() {
+        // The UI recorder's per-input-event shape: Global keyboard, clipboard
+        // and pointer window policy, excluded foreground then the open gate.
+        for channel in [
+            CaptureChannel::Keyboard,
+            CaptureChannel::Clipboard,
+            CaptureChannel::Pointer,
+        ] {
+            let mut diagnostics = Diagnostics::default();
+            let input = |condition, reason, at| {
+                simulated_event(
+                    channel,
+                    DiagnosticSource::WindowPolicy,
+                    CaptureScope::Global,
+                    condition,
+                    reason,
+                    at,
+                )
+            };
+            let excluded = |at| {
+                input(
+                    CaptureCondition::Suppressed,
+                    CaptureReason::ExcludedForeground,
+                    at,
+                )
+            };
+            let open = |at| input(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+            diagnostics.observe_at(excluded(0), 0);
+            diagnostics.observe_at(open(100), 100);
+            diagnostics.observe_at(excluded(200), 200);
+            assert_eq!(diagnostics.pending.len(), 1, "{channel:?}");
+            diagnostics.observe_at(open(1_000), 1_000);
+            diagnostics.observe_at(open(1_999), 1_999);
+            assert_eq!(diagnostics.pending.len(), 1, "{channel:?}");
+            diagnostics.observe_at(open(2_000), 2_000);
+            assert_eq!(diagnostics.pending.len(), 2, "{channel:?}");
+            assert_eq!(diagnostics.pending.back().unwrap().since_ms, 1_000);
+            // Returning to the excluded foreground is immediate.
+            diagnostics.observe_at(excluded(2_100), 2_100);
+            assert_eq!(diagnostics.pending.len(), 3, "{channel:?}");
+        }
+    }
+
+    #[test]
+    fn recurring_suppression_restarts_only_after_admission_lasted_the_dwell() {
+        let mut diagnostics = Diagnostics::default();
+        let input = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                condition,
+                reason,
+                at,
+            )
+        };
+        let failed = |at| {
+            input(
+                CaptureCondition::Suppressed,
+                CaptureReason::InputFocusOwnershipFailed,
+                at,
+            )
+        };
+        let open = |at| input(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+        // A stalled probe: no observation in the gap, so the live suppression
+        // persisted and is confirmed with its first onset, never shortened.
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(failed(100), 100);
+        diagnostics.observe_at(failed(1_500), 1_500);
+        assert_eq!(diagnostics.pending.len(), 2);
+        let published = diagnostics.pending.back().unwrap();
+        assert_eq!(published.since_ms, 100);
+        assert_eq!(published.observed_at_ms, 1_500);
+        // Admission held for less than the dwell (900-1_500) belongs to the
+        // span, which has then lasted the dwell from its first onset.
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(failed(100), 100);
+        diagnostics.observe_at(open(900), 900);
+        diagnostics.observe_at(failed(1_500), 1_500);
+        assert_eq!(diagnostics.pending.len(), 2);
+        let published = diagnostics.pending.back().unwrap();
+        assert_eq!(published.since_ms, 100);
+        assert_eq!(published.observed_at_ms, 1_500);
+        // Admission held for the dwell: the later failure is a new episode.
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(failed(100), 100);
+        for at in (200..1_500).step_by(200) {
+            diagnostics.observe_at(open(at), at);
+        }
+        diagnostics.observe_at(failed(1_500), 1_500);
+        assert_eq!(diagnostics.pending.len(), 1);
+        diagnostics.observe_at(failed(2_500), 2_500);
+        assert_eq!(diagnostics.pending.len(), 2);
+        assert_eq!(diagnostics.pending.back().unwrap().since_ms, 1_500);
+    }
+
+    #[test]
+    fn stalled_probe_suppression_is_confirmed_with_its_first_onset() {
+        let input = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                condition,
+                reason,
+                at,
+            )
+        };
+        let open = |at| input(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+        let suppressed = |reasons: &[CaptureReason], at| {
+            multi_reason_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                CaptureCondition::Suppressed,
+                reasons,
+                at,
+            )
+        };
+        let owner = [CaptureReason::InputFocusOwnershipFailed];
+        let stale = [CaptureReason::InputCheckStale];
+        // Keys typed during the stall arrive as stale rejections: a changed
+        // reason set confirms the suppression from its first onset.
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(suppressed(&owner, 100), 100);
+        diagnostics.observe_at(suppressed(&stale, 1_500), 1_500);
+        assert_eq!(diagnostics.pending.len(), 2);
+        let row = diagnostics.pending.back().unwrap();
+        assert_eq!(row.since_ms, 100);
+        assert_eq!(row.reasons, stale);
+        // The same stall followed by admission is not hidden.
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(suppressed(&owner, 100), 100);
+        diagnostics.observe_at(suppressed(&stale, 1_500), 1_500);
+        diagnostics.observe_at(open(1_525), 1_525);
+        diagnostics.observe_at(open(2_600), 2_600);
+        assert!(diagnostics
+            .pending
+            .iter()
+            .any(|row| row.condition == CaptureCondition::Suppressed && row.since_ms == 100));
+        assert_eq!(
+            diagnostics.pending.back().unwrap().condition,
+            CaptureCondition::Admitted
+        );
+        // One rejected poll, a stall, then admission: the suppression is
+        // published at the return, and recovery follows after the dwell.
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe_at(open(0), 0);
+        diagnostics.observe_at(suppressed(&owner, 100), 100);
+        diagnostics.observe_at(open(1_500), 1_500);
+        assert_eq!(diagnostics.pending.len(), 2);
+        let row = diagnostics.pending.back().unwrap();
+        assert_eq!(row.condition, CaptureCondition::Suppressed);
+        assert_eq!(row.since_ms, 100);
+        assert_eq!(row.observed_at_ms, 1_500);
+        assert_eq!(row.previous_since_ms, Some(0));
+        diagnostics.observe_at(open(2_499), 2_499);
+        assert_eq!(diagnostics.pending.len(), 2);
+        diagnostics.observe_at(open(2_500), 2_500);
+        assert_eq!(diagnostics.pending.len(), 3);
+        let recovery = diagnostics.pending.back().unwrap();
+        assert_eq!(recovery.condition, CaptureCondition::Admitted);
+        assert_eq!(recovery.since_ms, 1_500);
+        assert_eq!(recovery.previous_since_ms, Some(100));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Poll {
+        Open,
+        Reject(&'static [CaptureReason]),
+        Fail,
+        Stop,
+    }
+
+    #[test]
+    fn transient_input_suppression_follows_the_live_record_across_stalls() {
+        use CaptureCondition::{Admitted, Failed, Stopped, Suppressed};
+        use Poll::{Fail, Open, Reject, Stop};
+        const OPEN: &[CaptureReason] = &[CaptureReason::GateOpen];
+        const OWNER: &[CaptureReason] = &[CaptureReason::InputFocusOwnershipFailed];
+        const STALE: &[CaptureReason] = &[CaptureReason::InputCheckStale];
+        const GENERATION: &[CaptureReason] = &[CaptureReason::InputGenerationChanged];
+        const PASSWORD: &[CaptureReason] =
+            &[CaptureReason::InputCheckStale, CaptureReason::PasswordField];
+        const FAIL: &[CaptureReason] = &[CaptureReason::InputWorkerInitializationFailed];
+        const STOP: &[CaptureReason] = &[CaptureReason::SessionStopped];
+        let shape = |poll| match poll {
+            Open => (Admitted, OPEN),
+            Reject(reasons) => (Suppressed, reasons),
+            Fail => (Failed, FAIL),
+            Stop => (Stopped, STOP),
+        };
+        // Continuous 25 ms polls, as the producer emits them without a stall.
+        let polls = |from: u64, to: u64, poll: Poll| -> Vec<(u64, Poll)> {
+            (from..=to).step_by(25).map(|at| (at, poll)).collect()
+        };
+        // Expected rows after the initial open gate at 0: condition, reasons,
+        // since_ms, observed_at_ms, previous_since_ms. Each case notes the
+        // live record (an observation's state lasts until the next one).
+        type Row = (CaptureCondition, &'static [CaptureReason], u64, u64, u64);
+        let cases: Vec<(&str, Vec<(u64, Poll)>, Vec<Row>)> = vec![
+            (
+                // Suppressed 100-900, admitted 50 ms, suppressed from 950.
+                "F1: flap, stall, suppression continues",
+                vec![
+                    (100, Reject(OWNER)),
+                    (900, Open),
+                    (950, Reject(OWNER)),
+                    (2_500, Reject(STALE)),
+                    (2_600, Reject(STALE)),
+                    (3_500, Reject(STALE)),
+                ],
+                vec![(Suppressed, STALE, 100, 2_500, 0)],
+            ),
+            (
+                // As above, admitted again from 2_525.
+                "F1: flap, stall, admission",
+                vec![
+                    (100, Reject(OWNER)),
+                    (900, Open),
+                    (950, Reject(OWNER)),
+                    (2_500, Reject(STALE)),
+                    (2_525, Open),
+                    (3_525, Open),
+                ],
+                vec![
+                    (Suppressed, STALE, 100, 2_500, 0),
+                    (Admitted, OPEN, 2_525, 3_525, 100),
+                ],
+            ),
+            (
+                // Suppressed 100-2_500 apart from 900-950, admitted after.
+                "F1: flap, stall, admitted poll",
+                vec![
+                    (100, Reject(OWNER)),
+                    (900, Open),
+                    (950, Reject(OWNER)),
+                    (2_500, Open),
+                    (3_500, Open),
+                ],
+                vec![
+                    (Suppressed, OWNER, 100, 2_500, 0),
+                    (Admitted, OPEN, 2_500, 3_500, 100),
+                ],
+            ),
+            (
+                // Suppressed 100-5_000, then stopped.
+                "F2: stall, stop",
+                vec![(100, Reject(OWNER)), (5_000, Stop)],
+                vec![
+                    (Suppressed, OWNER, 100, 5_000, 0),
+                    (Stopped, STOP, 5_000, 5_000, 100),
+                ],
+            ),
+            (
+                "F2: stall, failure",
+                vec![(100, Reject(OWNER)), (1_500, Fail)],
+                vec![
+                    (Suppressed, OWNER, 100, 1_500, 0),
+                    (Failed, FAIL, 1_500, 1_500, 100),
+                ],
+            ),
+            (
+                "F2: stall, password field",
+                vec![(100, Reject(OWNER)), (1_500, Reject(PASSWORD))],
+                vec![
+                    (Suppressed, OWNER, 100, 1_500, 0),
+                    (Suppressed, PASSWORD, 1_500, 1_500, 100),
+                ],
+            ),
+            (
+                "F2: flap, stall, stop",
+                vec![
+                    (100, Reject(OWNER)),
+                    (900, Open),
+                    (950, Reject(OWNER)),
+                    (5_000, Stop),
+                ],
+                vec![
+                    (Suppressed, OWNER, 100, 5_000, 0),
+                    (Stopped, STOP, 5_000, 5_000, 100),
+                ],
+            ),
+            (
+                // Suppressed only 100-150: sub-dwell, admitted across the stall.
+                "F2: sub-dwell rejection, stall, stop",
+                vec![(100, Reject(OWNER)), (150, Open), (5_000, Stop)],
+                vec![(Stopped, STOP, 5_000, 5_000, 0)],
+            ),
+            (
+                // Admitted until 1_500 (the poll reports the stall's stale
+                // rejections), suppressed 1_500-1_525.
+                "F3: stall from admission, one stale poll",
+                vec![
+                    (100, Open),
+                    (1_500, Reject(STALE)),
+                    (1_525, Open),
+                    (2_525, Open),
+                ],
+                vec![
+                    (Suppressed, STALE, 1_500, 1_500, 0),
+                    (Admitted, OPEN, 1_525, 2_525, 1_500),
+                ],
+            ),
+            (
+                "F3: the same stale poll without a stall",
+                [
+                    polls(25, 1_475, Open),
+                    vec![(1_500, Reject(STALE))],
+                    polls(1_525, 3_000, Open),
+                ]
+                .concat(),
+                vec![],
+            ),
+            (
+                "T1: stall, changed transient reason",
+                vec![(100, Reject(OWNER)), (1_500, Reject(STALE))],
+                vec![(Suppressed, STALE, 100, 1_500, 0)],
+            ),
+            (
+                "T2: one rejected poll, stall, admission",
+                vec![
+                    (100, Reject(OWNER)),
+                    (1_500, Open),
+                    (2_499, Open),
+                    (2_500, Open),
+                ],
+                vec![
+                    (Suppressed, OWNER, 100, 1_500, 0),
+                    (Admitted, OPEN, 1_500, 2_500, 100),
+                ],
+            ),
+            (
+                "R1: stall, same rejection",
+                vec![(100, Reject(OWNER)), (1_500, Reject(OWNER))],
+                vec![(Suppressed, OWNER, 100, 1_500, 0)],
+            ),
+            (
+                "repeated stalls",
+                vec![
+                    (100, Reject(OWNER)),
+                    (1_500, Reject(OWNER)),
+                    (1_525, Open),
+                    (2_525, Open),
+                    (2_550, Reject(OWNER)),
+                    (4_000, Open),
+                    (5_000, Open),
+                    (5_025, Open),
+                    (6_500, Reject(STALE)),
+                ],
+                vec![
+                    (Suppressed, OWNER, 100, 1_500, 0),
+                    (Admitted, OPEN, 1_525, 2_525, 100),
+                    (Suppressed, OWNER, 2_550, 4_000, 1_525),
+                    (Admitted, OPEN, 4_000, 5_000, 2_550),
+                    (Suppressed, STALE, 6_500, 6_500, 4_000),
+                ],
+            ),
+            (
+                "stall during a reason change",
+                vec![
+                    (100, Reject(OWNER)),
+                    (400, Reject(GENERATION)),
+                    (2_000, Reject(STALE)),
+                ],
+                vec![(Suppressed, STALE, 100, 2_000, 0)],
+            ),
+            (
+                // The row carries the reasons the live record held last.
+                "stall during a reason change, admitted poll",
+                vec![
+                    (100, Reject(OWNER)),
+                    (400, Reject(GENERATION)),
+                    (2_000, Open),
+                    (3_000, Open),
+                ],
+                vec![
+                    (Suppressed, GENERATION, 100, 2_000, 0),
+                    (Admitted, OPEN, 2_000, 3_000, 100),
+                ],
+            ),
+            (
+                // A held cause change inside a published suppression.
+                "stall during a held reason change",
+                [
+                    polls(100, 1_100, Reject(OWNER)),
+                    vec![(1_125, Reject(STALE)), (2_500, Reject(STALE))],
+                ]
+                .concat(),
+                vec![
+                    (Suppressed, OWNER, 100, 1_100, 0),
+                    (Suppressed, STALE, 1_125, 2_500, 100),
+                ],
+            ),
+            (
+                "continual flapping",
+                (100..=1_100)
+                    .step_by(50)
+                    .map(|at| (at, if at % 100 == 0 { Reject(OWNER) } else { Open }))
+                    .collect(),
+                vec![(Suppressed, OWNER, 100, 1_100, 0)],
+            ),
+            (
+                "sub-dwell flicker",
+                [
+                    vec![
+                        (100, Reject(OWNER)),
+                        (150, Open),
+                        (300, Reject(OWNER)),
+                        (325, Open),
+                    ],
+                    polls(350, 3_000, Open),
+                ]
+                .concat(),
+                vec![],
+            ),
+            (
+                // Suppressed 100-125, admitted across the stall until 1_500.
+                "stall inside an admitted gap",
+                vec![
+                    (100, Reject(OWNER)),
+                    (125, Open),
+                    (1_500, Reject(OWNER)),
+                    (1_525, Open),
+                    (2_525, Open),
+                ],
+                vec![
+                    (Suppressed, OWNER, 1_500, 1_500, 0),
+                    (Admitted, OPEN, 1_525, 2_525, 1_500),
+                ],
+            ),
+        ];
+        for (name, observations, expected) in cases {
+            let observations: Vec<(u64, Poll)> =
+                std::iter::once((0, Open)).chain(observations).collect();
+            let mut diagnostics = Diagnostics::default();
+            for &(at, poll) in &observations {
+                let (condition, reasons) = shape(poll);
+                diagnostics.observe_at(
+                    multi_reason_event(
+                        CaptureChannel::Keyboard,
+                        DiagnosticSource::InputPrivacy,
+                        CaptureScope::Global,
+                        condition,
+                        reasons,
+                        at,
+                    ),
+                    at,
+                );
+            }
+            let rows: Vec<&CaptureDiagnostic> = diagnostics.pending.iter().collect();
+            assert_eq!(rows.len(), expected.len() + 1, "{name}: {rows:#?}");
+            assert_eq!(rows[0].condition, Admitted, "{name}");
+            for (row, &(condition, reasons, since, observed_at, previous)) in
+                rows[1..].iter().zip(&expected)
+            {
+                let mut reasons = reasons.to_vec();
+                reasons.sort_unstable();
+                assert_eq!(
+                    (
+                        row.condition,
+                        &row.reasons,
+                        row.since_ms,
+                        row.observed_at_ms,
+                        row.previous_since_ms
+                    ),
+                    (condition, &reasons, since, observed_at, Some(previous)),
+                    "{name}"
+                );
+            }
+            // Against the live record: every row starts at an observation of
+            // its condition, is confirmed no earlier than it starts, closes the
+            // previous row, and is never published twice.
+            for row in &rows {
+                assert!(row.since_ms <= row.observed_at_ms, "{name}");
+                assert!(
+                    observations
+                        .iter()
+                        .any(|&(at, poll)| at == row.since_ms && shape(poll).0 == row.condition),
+                    "{name}: onset {} not held by the live record",
+                    row.since_ms
+                );
+            }
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].previous_since_ms, Some(pair[0].since_ms), "{name}");
+                assert!(pair[0].since_ms <= pair[1].since_ms, "{name}");
+                assert!(!same_state(pair[0], pair[1]), "{name}: published twice");
+            }
+        }
+    }
+
+    #[test]
+    fn routine_excursion_does_not_restart_or_hide_behind_the_redaction_close() {
+        let screen = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(7),
+                condition,
+                reason,
+                at,
+            )
+        };
+        let clean = |at| screen(CaptureCondition::Admitted, CaptureReason::GateOpen, at);
+        let churn = |at| {
+            screen(
+                CaptureCondition::Redacted,
+                CaptureReason::ForegroundChanged,
+                at,
+            )
+        };
+        let open_interval = |diagnostics: &mut Diagnostics| {
+            diagnostics.observe_at(clean(0), 0);
+            diagnostics.observe_at(
+                screen(
+                    CaptureCondition::PartiallyRedacted,
+                    CaptureReason::ContentScreeningRedacted,
+                    1_000,
+                ),
+                1_000,
+            );
+            diagnostics.observe_at(clean(10_000), 10_000);
+        };
+        // One churn frame neither restarts the close nor moves its onset.
+        let mut diagnostics = Diagnostics::default();
+        open_interval(&mut diagnostics);
+        diagnostics.observe_at(churn(40_000), 40_000);
+        for at in (41_000..70_000).step_by(1_000) {
+            diagnostics.observe_at(clean(at), at);
+        }
+        assert_eq!(diagnostics.pending.len(), 2);
+        diagnostics.observe_at(clean(70_000), 70_000);
+        assert_eq!(diagnostics.pending.len(), 3);
+        let close = diagnostics.pending.back().unwrap();
+        assert_eq!(close.condition, CaptureCondition::Admitted);
+        assert_eq!(close.since_ms, 10_000);
+        assert_eq!(close.previous_since_ms, Some(1_000));
+        // Sustained churn publishes after one second and drops the close.
+        let mut diagnostics = Diagnostics::default();
+        open_interval(&mut diagnostics);
+        diagnostics.observe_at(churn(40_000), 40_000);
+        diagnostics.observe_at(churn(41_000), 41_000);
+        assert_eq!(diagnostics.pending.len(), 3);
+        assert_eq!(diagnostics.pending.back().unwrap().since_ms, 40_000);
+        diagnostics.observe_at(clean(42_000), 42_000);
+        diagnostics.observe_at(clean(43_000), 43_000);
+        assert_eq!(diagnostics.pending.len(), 4);
+        assert_eq!(diagnostics.pending.back().unwrap().since_ms, 42_000);
+    }
+
+    #[test]
+    fn real_stop_or_failure_publishes_immediately_while_a_change_is_held() {
+        // Redaction close held, then a stop and the reopening after it.
+        let mut diagnostics = Diagnostics::default();
+        let redaction = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Accessibility,
+                DiagnosticSource::Redaction,
+                CaptureScope::Monitor(3),
+                condition,
+                reason,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            redaction(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        diagnostics.observe_at(
+            redaction(
+                CaptureCondition::PartiallyRedacted,
+                CaptureReason::PiiTextRedaction,
+                10,
+            ),
+            10,
+        );
+        diagnostics.observe_at(
+            redaction(CaptureCondition::Admitted, CaptureReason::GateOpen, 20),
+            20,
+        );
+        assert_eq!(diagnostics.pending.len(), 2);
+        diagnostics.observe_at(
+            redaction(CaptureCondition::Stopped, CaptureReason::ScreenLocked, 30),
+            30,
+        );
+        assert_eq!(diagnostics.pending.len(), 3);
+        diagnostics.observe_at(
+            redaction(CaptureCondition::Admitted, CaptureReason::GateOpen, 40),
+            40,
+        );
+        assert_eq!(diagnostics.pending.len(), 4);
+        // Window churn held, then a capture failure and a disconnect.
+        let mut diagnostics = Diagnostics::default();
+        let window = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(3),
+                condition,
+                reason,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            window(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        diagnostics.observe_at(
+            window(
+                CaptureCondition::Redacted,
+                CaptureReason::ForegroundChanged,
+                10,
+            ),
+            10,
+        );
+        assert_eq!(diagnostics.pending.len(), 1);
+        diagnostics.observe_at(
+            window(CaptureCondition::Failed, CaptureReason::CaptureFailure, 20),
+            20,
+        );
+        diagnostics.observe_at(
+            window(
+                CaptureCondition::Stopped,
+                CaptureReason::MonitorDisconnected,
+                30,
+            ),
+            30,
+        );
+        assert_eq!(diagnostics.pending.len(), 3);
+        // Input focus churn held, then the session stops.
+        let mut diagnostics = Diagnostics::default();
+        let input = |condition, reason, at| {
+            simulated_event(
+                CaptureChannel::Keyboard,
+                DiagnosticSource::InputPrivacy,
+                CaptureScope::Global,
+                condition,
+                reason,
+                at,
+            )
+        };
+        diagnostics.observe_at(
+            input(CaptureCondition::Admitted, CaptureReason::GateOpen, 0),
+            0,
+        );
+        diagnostics.observe_at(
+            input(
+                CaptureCondition::Suppressed,
+                CaptureReason::InputFocusOwnershipFailed,
+                10,
+            ),
+            10,
+        );
+        assert_eq!(diagnostics.pending.len(), 1);
+        diagnostics.observe_at(
+            input(CaptureCondition::Stopped, CaptureReason::SessionStopped, 20),
+            20,
+        );
+        assert_eq!(diagnostics.pending.len(), 2);
+        assert_eq!(
+            diagnostics.pending.back().unwrap().condition,
+            CaptureCondition::Stopped
+        );
+    }
+
+    #[test]
+    fn excluded_apps_only_change_keeps_live_state_without_new_interval() {
+        let mut diagnostics = Diagnostics::default();
+        let window = |apps: &[&str], at| {
+            let mut event = simulated_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(4),
+                CaptureCondition::Suppressed,
+                CaptureReason::ExcludedForeground,
+                at,
+            );
+            event.excluded_apps = apps.iter().map(|app| app.to_string()).collect();
+            event
+        };
+        diagnostics.observe_at(window(&["synthetic-a.exe"], 0), 0);
+        diagnostics.observe_at(window(&["synthetic-b.exe"], 10), 10);
+        diagnostics.observe_at(
+            window(&["synthetic-b.exe", "synthetic-c.exe"], 2_000),
+            2_000,
+        );
+        assert_eq!(diagnostics.pending.len(), 1);
+        assert_eq!(
+            diagnostics.pending[0].excluded_apps,
+            ["synthetic-a.exe".to_string()]
+        );
+        let current = diagnostics.current.values().next().unwrap();
+        assert_eq!(
+            current.excluded_apps,
+            ["synthetic-b.exe", "synthetic-c.exe"]
+        );
+        assert_eq!(current.since_ms, 0);
+        assert_eq!(current.observed_at_ms, 2_000);
     }
     #[test]
     fn repeated_check_refreshes_observation_without_new_transition() {

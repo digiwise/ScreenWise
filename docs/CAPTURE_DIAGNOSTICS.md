@@ -82,6 +82,19 @@ Each changed condition/reason/rule records `observed_at_ms`, `since_ms` and
 closes the previous observed segment at its observation time. Subtraction gives
 the observed segment duration. Unchanged observations are deduplicated; the
 stored onset remains available until another observation changes the state.
+A change in `excluded_apps` alone is not a new state: the live interval keeps
+the latest list, but history keeps the list it was published with.
+
+Notice history (not admission or the live state) debounces churn; see
+[capture-state flapping](CAPTURE_EVENT_FLAP_FIX.md#notice-churn-debounce-2026-11-27).
+Initial states, stops, failures and real privacy pauses publish at once. A
+held change is published only by a later observation, so `since_ms` keeps
+its first onset while `observed_at_ms` is the confirmation time. A held
+input suppression that already lasted a second is published before the
+observation that ends it (for example a stop), so one observation can add
+two rows. A held change with no later observation is not published;
+per-input-event keys (keyboard, clipboard and pointer window policy, pointer
+redaction) confirm only at the next input.
 Overlapping sources remain independent: one gate clearing does not establish
 that a device or channel resumed. Graceful writer shutdown closes known producer
 segments as `stopped/session_stopped`. An abrupt exit leaves an interval open;
