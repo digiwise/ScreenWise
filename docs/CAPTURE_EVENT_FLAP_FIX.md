@@ -86,8 +86,11 @@ and the live state are unchanged; producers are unchanged.
   with an excluded background window, maximised window only or include
   filter) closes it the same way, after 60 seconds rather than one second
   (owner decision, 2026-11-28). A single routine foreground-churn frame in
-  between neither restarts nor delays this; a switch between clean and
-  cropped frames restarts it (see Limits).
+  between neither restarts nor delays this. Clean and cropped frames count
+  as one close: switching between them does not restart the wait, and if
+  any cropped frame was seen during it the close reports cropping from the
+  first onset (a clean run after that publishes after its one-second dwell),
+  so history never shows full capture for a period that included cropping.
   Dropping a reason is held the same way; an added reason (another redaction, a UIA failure,
   fail-open screening, a pointer password-probe failure, truncated
   diagnostics) publishes at once. Other routine window churn after a partial
@@ -106,10 +109,10 @@ after an excluded foreground) are published only at the next input, and a
 row's timestamp can be far from its `since_ms`. Alternation between two
 redaction states that are not subsets of each other, or whose matched rules
 differ (rule references keep producer order, so a window z-order swap
-counts), still adds a row per change. Clean and routine cropped frames
-alternating after a partial redaction each restart the 60-second close, so
-the interval stays open (reporting less capture than took place) until one
-of them holds for 60 seconds. Sub-second input
+counts), still adds a row per change. A redaction close that saw cropping
+reports cropping for its clean frames too (less capture than took place,
+never more), with the reasons and rules of the latest crop; its onset can
+predate that rule's first match. Sub-second input
 suppressions and single-frame withheld frames no longer get their own
 notice; that includes a routine window state seen in one frame, followed by
 a capture gap and then the previously published state, however long the gap.

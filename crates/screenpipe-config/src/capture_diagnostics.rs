@@ -477,10 +477,11 @@ type Key = (CaptureChannel, DiagnosticSource, CaptureScope);
 // for per-frame window policy it absorbs a state seen in a single frame.
 const NOISY_DIAGNOSTIC_DWELL_MS: u64 = 1_000;
 // A partial-redaction interval stays open while redacted frames recur and
-// closes once none was seen for this long after the first clean frame. Two
-// default idle-capture periods (30 s), so one clean idle frame between
-// redacted ones does not close it. Routine window churn in between does not
-// restart the wait, and the close keeps the first clean frame as its onset.
+// closes once none was seen for this long after the first clean or routine
+// cropped frame. Two default idle-capture periods (30 s), so one clean idle
+// frame between redacted ones does not close it. Routine window churn in
+// between does not restart the wait, and the close keeps that first frame as
+// its onset.
 const REDACTION_CLOSE_DWELL_MS: u64 = 60_000;
 
 /// How long a changed state must hold before history publishes it.
@@ -492,7 +493,9 @@ enum Dwell {
     /// Transient input suppression from the published open gate, held as a
     /// [`SuppressionSpan`] until the live record has held it this long.
     Recurring(u64),
-    /// Partial-redaction close or narrowing: Steady, held in its own slot.
+    /// Partial-redaction close or narrowing, held in its own slot: Steady,
+    /// except that clean and routine cropped frames count as one close
+    /// ([`hold_close`]).
     Closing(u64),
 }
 
@@ -642,6 +645,15 @@ fn routine_window_state(event: &CaptureDiagnostic) -> bool {
     }
 }
 
+/// A stored frame that ends a partial-redaction interval after the closing
+/// dwell: the open gate, or a routine background-only crop. The open-gate arm
+/// is source-agnostic (the Redaction source closes to it as well);
+/// `routine_window_state` is WindowPolicy-only, so it cannot replace that arm.
+fn redaction_close_state(event: &CaptureDiagnostic) -> bool {
+    (event.condition == CaptureCondition::Admitted && event.reasons == [CaptureReason::GateOpen])
+        || (event.condition == CaptureCondition::ActiveWindowOnly && routine_window_state(event))
+}
+
 /// The publish decision for a change from `previous`. `None` publishes now:
 /// initial states, stops, failures and real privacy pauses are never held.
 fn transition_dwell(previous: &CaptureDiagnostic, event: &CaptureDiagnostic) -> Option<Dwell> {
@@ -692,14 +704,8 @@ fn transition_dwell(previous: &CaptureDiagnostic, event: &CaptureDiagnostic) -> 
     // finding and publishes at once; routine pauses keep their 1 s dwell. A
     // routine background-only crop is a stored frame like the open gate, so it
     // closes the interval only after the closing dwell too (owner, 2026-11-28).
-    // The open-gate arm is source-agnostic (the Redaction source closes to it
-    // as well); `routine_window_state` is WindowPolicy-only, so it cannot
-    // replace that arm.
     if previous.condition == CaptureCondition::PartiallyRedacted {
-        let close = (event.condition == CaptureCondition::Admitted
-            && event.reasons == [CaptureReason::GateOpen])
-            || (event.condition == CaptureCondition::ActiveWindowOnly
-                && routine_window_state(event));
+        let close = redaction_close_state(event);
         let narrowed = event.condition == CaptureCondition::PartiallyRedacted
             && event.rules == previous.rules
             && event
@@ -801,9 +807,9 @@ impl DiagnosticTransition {
         {
             None => false,
             Some(Dwell::Closing(required)) => {
-                // A clean or narrowed frame ends any routine excursion.
+                // A closing or narrowed frame ends any routine excursion.
                 self.candidate = None;
-                hold(&mut self.closing, &mut event, required, tick_ms)
+                hold_close(&mut self.closing, &mut event, required, tick_ms)
             }
             // `observe` routes Recurring to the span before this point.
             Some(Dwell::Steady(required) | Dwell::Recurring(required)) => {
@@ -850,6 +856,37 @@ fn hold(
             true
         }
     }
+}
+
+/// Advances the held partial-redaction close or narrowing; true while it is
+/// still held. Clean and routine cropped frames are one close: switching
+/// between them neither restarts the wait nor moves its first onset. A crop
+/// seen during the wait is what the close reports (the latest one seen), so
+/// history never shows the open gate for a period that included cropping; a
+/// clean run after it publishes after its own dwell.
+fn hold_close(
+    slot: &mut Option<Candidate>,
+    event: &mut CaptureDiagnostic,
+    required: u64,
+    tick_ms: u64,
+) -> bool {
+    // Fold the family into one held state, then let `hold` decide.
+    if let Some(candidate) = slot.as_mut().filter(|candidate| {
+        tick_ms >= candidate.started
+            && redaction_close_state(&candidate.first)
+            && redaction_close_state(event)
+    }) {
+        if event.condition == CaptureCondition::ActiveWindowOnly {
+            let since_ms = candidate.first.since_ms;
+            candidate.first = event.clone();
+            candidate.first.since_ms = since_ms;
+        } else if !same_state(&candidate.first, event) {
+            let observed_at_ms = event.observed_at_ms;
+            *event = candidate.first.clone();
+            event.observed_at_ms = observed_at_ms;
+        }
+    }
+    hold(slot, event, required, tick_ms)
 }
 
 fn diagnostic_tick_ms() -> u64 {
@@ -1979,6 +2016,109 @@ mod tests {
             );
             assert_eq!(diagnostics.pending.len(), 5, "{channel:?}");
         }
+    }
+
+    #[test]
+    fn clean_and_cropped_frames_are_one_redaction_close() {
+        let mut diagnostics = Diagnostics::default();
+        let frame = |condition, reasons: &[CaptureReason], at| {
+            multi_reason_event(
+                CaptureChannel::Ocr,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(1),
+                condition,
+                reasons,
+                at,
+            )
+        };
+        let clean = |at| frame(CaptureCondition::Admitted, &[CaptureReason::GateOpen], at);
+        let cropped = |at| {
+            frame(
+                CaptureCondition::ActiveWindowOnly,
+                &[CaptureReason::ExcludedBackground],
+                at,
+            )
+        };
+        diagnostics.observe_at(clean(0), 0);
+        diagnostics.observe_at(
+            frame(
+                CaptureCondition::PartiallyRedacted,
+                &[
+                    CaptureReason::ExcludedBackground,
+                    CaptureReason::ContentScreeningRedacted,
+                ],
+                5_000,
+            ),
+            5_000,
+        );
+        // Clean and cropped frames alternate: the wait runs from the first.
+        for at in (10_000..70_000).step_by(5_000) {
+            let event = if (at / 5_000) % 2 == 0 {
+                clean(at)
+            } else {
+                cropped(at)
+            };
+            diagnostics.observe_at(event, at);
+        }
+        assert_eq!(diagnostics.pending.len(), 2);
+        // Confirmed by a clean frame, the close still reports the crop seen
+        // during the wait, from the first onset.
+        diagnostics.observe_at(clean(70_000), 70_000);
+        assert_eq!(diagnostics.pending.len(), 3);
+        let close = diagnostics.pending.back().unwrap();
+        assert_eq!(close.condition, CaptureCondition::ActiveWindowOnly);
+        assert_eq!(close.since_ms, 10_000);
+        assert_eq!(close.observed_at_ms, 70_000);
+        // The clean run then publishes after its own dwell.
+        diagnostics.observe_at(clean(71_000), 71_000);
+        diagnostics.observe_at(clean(72_000), 72_000);
+        assert_eq!(diagnostics.pending.len(), 4);
+        let reopened = diagnostics.pending.back().unwrap();
+        assert_eq!(reopened.condition, CaptureCondition::Admitted);
+        assert_eq!(reopened.since_ms, 70_000);
+        assert_eq!(reopened.previous_since_ms, Some(10_000));
+        let redacted = |at| {
+            frame(
+                CaptureCondition::PartiallyRedacted,
+                &[
+                    CaptureReason::ExcludedBackground,
+                    CaptureReason::ContentScreeningRedacted,
+                ],
+                at,
+            )
+        };
+        // A redacted frame during the wait forgets the crop seen before it.
+        diagnostics.observe_at(redacted(80_000), 80_000);
+        diagnostics.observe_at(clean(85_000), 85_000);
+        diagnostics.observe_at(cropped(90_000), 90_000);
+        diagnostics.observe_at(redacted(95_000), 95_000);
+        for at in (100_000..=160_000).step_by(5_000) {
+            diagnostics.observe_at(clean(at), at);
+        }
+        assert_eq!(diagnostics.pending.len(), 6);
+        let close = diagnostics.pending.back().unwrap();
+        assert_eq!(close.condition, CaptureCondition::Admitted);
+        assert_eq!(close.since_ms, 100_000);
+        // Confirmed by a crop after a clean start, the close reports the
+        // latest crop's reasons with the family's first onset.
+        diagnostics.observe_at(redacted(170_000), 170_000);
+        diagnostics.observe_at(clean(175_000), 175_000);
+        diagnostics.observe_at(cropped(180_000), 180_000);
+        let maximised = |at| {
+            frame(
+                CaptureCondition::ActiveWindowOnly,
+                &[CaptureReason::MaximisedWindowOnly],
+                at,
+            )
+        };
+        for at in (185_000..=235_000).step_by(5_000) {
+            diagnostics.observe_at(maximised(at), at);
+        }
+        assert_eq!(diagnostics.pending.len(), 8);
+        let close = diagnostics.pending.back().unwrap();
+        assert_eq!(close.condition, CaptureCondition::ActiveWindowOnly);
+        assert_eq!(close.reasons, [CaptureReason::MaximisedWindowOnly]);
+        assert_eq!(close.since_ms, 175_000);
     }
 
     #[test]
