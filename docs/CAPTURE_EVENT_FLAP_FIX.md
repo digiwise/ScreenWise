@@ -81,11 +81,16 @@ and the live state are unchanged; producers are unchanged.
   opens an interval at once. It stays open while redacted frames recur. It
   closes to the open gate when a clean frame arrives 60 seconds (two default
   idle-capture periods) after the first clean frame with no redacted frame
-  in between; the close keeps that first clean frame as its onset. A single
-  routine churn frame in between neither restarts nor delays this.
+  in between; the close keeps that first clean frame as its onset. On
+  Windows screen/OCR, routine active-window-only cropping (a stored frame
+  with an excluded background window, maximised window only or include
+  filter) closes it the same way, after 60 seconds rather than one second
+  (owner decision, 2026-11-28). A single routine foreground-churn frame in
+  between neither restarts nor delays this; a switch between clean and
+  cropped frames restarts it (see Limits).
   Dropping a reason is held the same way; an added reason (another redaction, a UIA failure,
   fail-open screening, a pointer password-probe failure, truncated
-  diagnostics) publishes at once. Routine window churn after a partial
+  diagnostics) publishes at once. Other routine window churn after a partial
   redaction uses the one-second dwell above. A stop or failure publishes at
   once, and a state after a stop is published like an initial state.
 
@@ -101,9 +106,10 @@ after an excluded foreground) are published only at the next input, and a
 row's timestamp can be far from its `since_ms`. Alternation between two
 redaction states that are not subsets of each other, or whose matched rules
 differ (rule references keep producer order, so a window z-order swap
-counts), still adds a row per change. On Windows screen/OCR, alternation
-between partial redaction and active-window-only cropping (an excluded
-background window) is also not merged into one interval. Sub-second input
+counts), still adds a row per change. Clean and routine cropped frames
+alternating after a partial redaction each restart the 60-second close, so
+the interval stays open (reporting less capture than took place) until one
+of them holds for 60 seconds. Sub-second input
 suppressions and single-frame withheld frames no longer get their own
 notice; that includes a routine window state seen in one frame, followed by
 a capture gap and then the previously published state, however long the gap.

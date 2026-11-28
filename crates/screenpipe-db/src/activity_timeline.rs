@@ -49,7 +49,7 @@ pub fn timeline_row_cap(limit: usize) -> usize {
 /// A `window_focus` joins the `app_switch` before it only within this gap.
 pub const FOCUS_JOIN_MAX_GAP: Duration = Duration::seconds(2);
 /// Consecutive `text`/`key` events in one app merge while gaps stay within this.
-pub const TYPING_MERGE_MAX_GAP: Duration = Duration::seconds(5);
+pub const TYPING_MERGE_MAX_GAP: Duration = Duration::seconds(30);
 
 /// Raw `ui_events` columns the timeline needs (a subset of what
 /// `/activity/ui-events` and `search_ui_events` already expose).
@@ -801,16 +801,17 @@ mod tests {
             typed("10:00:00", Some("a"), "ab"),
             key("10:00:00", Some("a")),
             typed("10:00:03", Some("a"), "c"),
-            typed("10:00:09", Some("a"), "far"),
-            typed("10:00:10", Some("b"), "bb"),
-            click("10:00:11", "b", None, None),
-            typed("10:00:12", Some("b"), "after click"),
+            typed("10:00:29", Some("a"), "d"),
+            typed("10:01:00", Some("a"), "far"),
+            typed("10:01:01", Some("b"), "bb"),
+            click("10:01:02", "b", None, None),
+            typed("10:01:03", Some("b"), "after click"),
         ];
         let e = build_timeline(&rows);
         let texts: Vec<_> = e.iter().map(|x| x.text.as_deref().unwrap_or("-")).collect();
-        assert_eq!(texts, vec!["abc", "far", "bb", "-", "after click"]);
-        assert_eq!(e[0].count, 3);
-        assert_eq!(e[0].end, t("10:00:03"));
+        assert_eq!(texts, vec!["abcd", "far", "bb", "-", "after click"]);
+        assert_eq!(e[0].count, 4);
+        assert_eq!(e[0].end, t("10:00:29"));
     }
 
     #[test]

@@ -689,10 +689,17 @@ fn transition_dwell(previous: &CaptureDiagnostic, event: &CaptureDiagnostic) -> 
     // One partial-redaction interval while redacted frames recur: it closes to
     // the open gate, or drops reasons, only after the closing dwell. An added
     // reason (a failure, fail-open screening, another redaction) is a new
-    // finding and publishes at once; routine window churn keeps its 1 s dwell.
+    // finding and publishes at once; routine pauses keep their 1 s dwell. A
+    // routine background-only crop is a stored frame like the open gate, so it
+    // closes the interval only after the closing dwell too (owner, 2026-11-28).
+    // The open-gate arm is source-agnostic (the Redaction source closes to it
+    // as well); `routine_window_state` is WindowPolicy-only, so it cannot
+    // replace that arm.
     if previous.condition == CaptureCondition::PartiallyRedacted {
-        let close = event.condition == CaptureCondition::Admitted
-            && event.reasons == [CaptureReason::GateOpen];
+        let close = (event.condition == CaptureCondition::Admitted
+            && event.reasons == [CaptureReason::GateOpen])
+            || (event.condition == CaptureCondition::ActiveWindowOnly
+                && routine_window_state(event));
         let narrowed = event.condition == CaptureCondition::PartiallyRedacted
             && event.rules == previous.rules
             && event
@@ -1903,6 +1910,141 @@ mod tests {
             assert_eq!(close.since_ms, 125_000);
             assert_eq!(close.previous_since_ms, Some(15_000));
         }
+    }
+
+    #[test]
+    fn background_crop_after_partial_redaction_closes_after_closing_dwell() {
+        for channel in [CaptureChannel::Screen, CaptureChannel::Ocr] {
+            let mut diagnostics = Diagnostics::default();
+            let frame = |condition, reasons: &[CaptureReason], at| {
+                multi_reason_event(
+                    channel,
+                    DiagnosticSource::WindowPolicy,
+                    CaptureScope::Monitor(1),
+                    condition,
+                    reasons,
+                    at,
+                )
+            };
+            let redacted = |at| {
+                frame(
+                    CaptureCondition::PartiallyRedacted,
+                    &[
+                        CaptureReason::ExcludedBackground,
+                        CaptureReason::ContentScreeningRedacted,
+                    ],
+                    at,
+                )
+            };
+            let cropped = |at| {
+                frame(
+                    CaptureCondition::ActiveWindowOnly,
+                    &[CaptureReason::ExcludedBackground],
+                    at,
+                )
+            };
+            diagnostics.observe_at(cropped(0), 0);
+            diagnostics.observe_at(redacted(5_000), 5_000);
+            assert_eq!(diagnostics.pending.len(), 2, "{channel:?}");
+            // Redacted and cropped frames alternating keep one interval.
+            for (index, at) in (10_000..=120_000).step_by(5_000).enumerate() {
+                let event = if index % 3 == 2 {
+                    redacted(at)
+                } else {
+                    cropped(at)
+                };
+                diagnostics.observe_at(event, at);
+            }
+            diagnostics.observe_at(redacted(122_000), 122_000);
+            assert_eq!(diagnostics.pending.len(), 2, "{channel:?}");
+            // Cropped frames close it only after the closing dwell.
+            for at in (125_000..185_000).step_by(5_000) {
+                diagnostics.observe_at(cropped(at), at);
+            }
+            assert_eq!(diagnostics.pending.len(), 2, "{channel:?}");
+            diagnostics.observe_at(cropped(185_000), 185_000);
+            assert_eq!(diagnostics.pending.len(), 3, "{channel:?}");
+            let close = diagnostics.pending.back().unwrap();
+            assert_eq!(close.condition, CaptureCondition::ActiveWindowOnly);
+            assert_eq!(close.since_ms, 125_000);
+            // A non-routine pause after partial redaction stays immediate.
+            diagnostics.observe_at(redacted(190_000), 190_000);
+            diagnostics.observe_at(
+                frame(
+                    CaptureCondition::Redacted,
+                    &[CaptureReason::ExcludedForeground],
+                    190_100,
+                ),
+                190_100,
+            );
+            assert_eq!(diagnostics.pending.len(), 5, "{channel:?}");
+        }
+    }
+
+    #[test]
+    fn cropped_close_survives_one_churn_frame_and_extra_reasons_stay_immediate() {
+        let mut diagnostics = Diagnostics::default();
+        let frame = |condition, reasons: &[CaptureReason], at| {
+            multi_reason_event(
+                CaptureChannel::Screen,
+                DiagnosticSource::WindowPolicy,
+                CaptureScope::Monitor(1),
+                condition,
+                reasons,
+                at,
+            )
+        };
+        let redacted = |at| {
+            frame(
+                CaptureCondition::PartiallyRedacted,
+                &[
+                    CaptureReason::ExcludedBackground,
+                    CaptureReason::ContentScreeningRedacted,
+                ],
+                at,
+            )
+        };
+        let cropped = |at| {
+            frame(
+                CaptureCondition::ActiveWindowOnly,
+                &[CaptureReason::ExcludedBackground],
+                at,
+            )
+        };
+        diagnostics.observe_at(cropped(0), 0);
+        diagnostics.observe_at(redacted(5_000), 5_000);
+        diagnostics.observe_at(cropped(10_000), 10_000);
+        // One foreground-churn frame neither restarts nor moves the close.
+        diagnostics.observe_at(
+            frame(
+                CaptureCondition::Redacted,
+                &[CaptureReason::ForegroundChanged],
+                20_000,
+            ),
+            20_000,
+        );
+        for at in (30_000..70_000).step_by(5_000) {
+            diagnostics.observe_at(cropped(at), at);
+        }
+        assert_eq!(diagnostics.pending.len(), 2);
+        diagnostics.observe_at(cropped(70_000), 70_000);
+        assert_eq!(diagnostics.pending.len(), 3);
+        assert_eq!(diagnostics.pending.back().unwrap().since_ms, 10_000);
+        // A crop carrying a non-routine reason after partial redaction is a
+        // new finding and publishes at once.
+        diagnostics.observe_at(redacted(75_000), 75_000);
+        diagnostics.observe_at(
+            frame(
+                CaptureCondition::ActiveWindowOnly,
+                &[
+                    CaptureReason::ExcludedBackground,
+                    CaptureReason::UiaWalkTimeout,
+                ],
+                75_100,
+            ),
+            75_100,
+        );
+        assert_eq!(diagnostics.pending.len(), 5);
     }
 
     #[test]
