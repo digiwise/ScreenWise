@@ -107,7 +107,8 @@ if ($RegisterStartup) {
     $startupValue = '"{0}" -NoProfile -WindowStyle Hidden -File "{1}" -ManifestPath "{2}"' -f $powershell, $launchScript, $manifestPath
     $startupKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $startupName = 'ScreenWiseLocalDeployment'
-    $existing = Get-ItemPropertyValue -LiteralPath $startupKey -Name $startupName -ErrorAction SilentlyContinue
+    # Get-ItemPropertyValue throws for a missing value even when told to continue.
+    $existing = (Get-ItemProperty -LiteralPath $startupKey -ErrorAction SilentlyContinue).$startupName
     if ($existing -and $existing -cne $startupValue) { throw 'Conflicting login-startup entry; it was not overwritten.' }
 }
 if (!$PiRuntimePath -and $old -and $old.PSObject.Properties['pi_runtime_directory']) {
@@ -290,9 +291,11 @@ $manifest = [ordered]@{
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
 if ($RegisterStartup) {
     # Startup uses the same fail-closed launcher, never a direct executable command.
-    $existing = Get-ItemPropertyValue -LiteralPath $startupKey -Name $startupName -ErrorAction SilentlyContinue
+    # Get-ItemPropertyValue throws for a missing value even when told to continue.
+    $existing = (Get-ItemProperty -LiteralPath $startupKey -ErrorAction SilentlyContinue).$startupName
     if ($existing -and $existing -cne $startupValue) { throw 'Conflicting login-startup entry; it was not overwritten.' }
-    $null = New-Item -Path $startupKey -Force
+    # Never New-Item -Force an existing key: it recreates it, deleting every other value.
+    if (!(Test-Path -LiteralPath $startupKey)) { $null = New-Item -Path $startupKey }
     Set-ItemProperty -LiteralPath $startupKey -Name $startupName -Value $startupValue
 }
 Write-Host "Deployed $BuildProfile binaries."
