@@ -376,6 +376,28 @@ impl CaretText {
         }
     }
 
+    /// Its lines as stored: a line window's first row loses a bare-mark
+    /// prompt ([`Prompt::bare_mark`]) and one space after it.
+    fn stored_lines(&self) -> Vec<String> {
+        let mut lines = self.lines.clone();
+        let prompt = self
+            .prompt
+            .as_ref()
+            .filter(|_| self.source == TextSource::TextPatternLines);
+        if let (Some(prompt), Some(first)) = (prompt, lines.first_mut()) {
+            // Only a mark followed by a space or the row's end: `>>>` or
+            // `$VAR` starting a row is not a bare prompt.
+            let rest = first.strip_prefix(&prompt.text).and_then(|rest| {
+                rest.strip_prefix(char::is_whitespace)
+                    .or_else(|| rest.is_empty().then_some(rest))
+            });
+            if let Some(rest) = rest.filter(|_| prompt.is_bare_mark()) {
+                *first = rest.to_string();
+            }
+        }
+        lines
+    }
+
     /// The field holds no visible text.
     fn is_blank(&self) -> bool {
         blank(&self.lines)
@@ -531,8 +553,20 @@ pub struct Prompt {
     footer: Option<String>,
     /// Remembered from an earlier edit in the field, not learnt for this
     /// one: another program may have its prompt there now, so it is not
-    /// used for a caret line with a different prompt of its own.
+    /// used for a caret line with a different prompt of its own, unless its
+    /// input is still framed by it (a row above starting with it, its
+    /// footer below).
     remembered: bool,
+}
+
+impl Prompt {
+    /// The prompt is only a mark (`❯`, `>`, `$`): a chat app's decoration,
+    /// not part of what was typed. A prompt with more before its mark (a
+    /// shell's path) says where a command ran.
+    fn is_bare_mark(&self) -> bool {
+        let mut chars = self.text.trim().chars();
+        chars.next().is_some_and(|ch| PROMPT_MARKS.contains(&ch)) && chars.next().is_none()
+    }
 }
 
 /// A line window cut to the input at its prompt.
@@ -566,6 +600,22 @@ fn cut_window(text: &str, caret: usize, prompt: Option<&Prompt>) -> Window {
         (head[..end].to_string(), empty)
     });
     let at_empty_prompt = own.as_ref().is_some_and(|&(_, empty)| empty);
+    // The nearest row at or above the caret's that starts with the prompt,
+    // not past its footer: a chat app draws that border above its input
+    // too, and rows above it are its transcript.
+    let start_of = |prompt: &Prompt| {
+        (row.saturating_sub(MAX_READ_LINES - 1)..=row)
+            .rev()
+            .take_while(|&at| at == row || prompt.footer.as_deref() != Some(rows[at].trim()))
+            .find(|&at| rows[at].starts_with(&prompt.text))
+    };
+    // How many rows below the caret's lie above the prompt's footer.
+    let footer_below = |prompt: &Prompt| {
+        let footer = prompt.footer.as_deref()?;
+        rows[row + 1..]
+            .iter()
+            .position(|below| below.trim() == footer)
+    };
     let prompt = match own {
         Some((text, true)) => Some(Prompt {
             text,
@@ -578,7 +628,15 @@ fn cut_window(text: &str, caret: usize, prompt: Option<&Prompt>) -> Window {
         }),
         own => prompt
             .filter(|prompt| {
-                !prompt.remembered || own.as_ref().is_none_or(|(text, _)| *text == prompt.text)
+                // Its input is still on screen: a mark typed or pasted into
+                // a wrapped row is not another program's prompt.
+                let framed = || {
+                    footer_below(prompt).is_some()
+                        && start_of(prompt).is_some_and(|start| start < row)
+                };
+                !prompt.remembered
+                    || own.as_ref().is_none_or(|(text, _)| *text == prompt.text)
+                    || framed()
             })
             .cloned()
             .or_else(|| {
@@ -589,19 +647,11 @@ fn cut_window(text: &str, caret: usize, prompt: Option<&Prompt>) -> Window {
                 })
             }),
     };
-    let start = prompt
-        .as_ref()
-        .and_then(|prompt| {
-            (row.saturating_sub(MAX_READ_LINES - 1)..=row)
-                .rev()
-                .find(|&at| rows[at].starts_with(&prompt.text))
-        })
-        .unwrap_or(row);
+    let start = prompt.as_ref().and_then(start_of).unwrap_or(row);
     let below = &rows[row + 1..];
     let below = prompt
         .as_ref()
-        .and_then(|prompt| prompt.footer.as_deref())
-        .and_then(|footer| below.iter().position(|row| row.trim() == footer))
+        .and_then(footer_below)
         .map_or(&below[..0], |end| &below[..end]);
     let mut kept: Vec<&str> = rows[start..row].iter().map(|row| row.trim_end()).collect();
     let caret = kept.iter().map(|row| row.len() + 1).sum::<usize>() + column;
@@ -1176,12 +1226,14 @@ impl EditTracker {
                 return None;
             }
         };
-        let (before_lines, after_lines) = match before {
+        let after_rows = after.stored_lines();
+        let before_rows = before.map(CaretText::stored_lines);
+        let (before_lines, after_lines) = match &before_rows {
             Some(before) => {
                 let (b, a) = if one_read || after.source == TextSource::TextPatternLines {
-                    (before.lines.as_slice(), after.lines.as_slice())
+                    (before.as_slice(), after_rows.as_slice())
                 } else {
-                    aligned(&before.lines, &after.lines)
+                    aligned(before, &after_rows)
                 };
                 let (b, a) = changed_lines(b, a);
                 // Nothing visible changed (a blank line added or removed).
@@ -1193,7 +1245,7 @@ impl EditTracker {
             // Nothing to line up with: the caret's own paragraph, without
             // the one before it.
             None => {
-                let own = &after.lines[after.own..];
+                let own = &after_rows[after.own..];
                 if blank(own) {
                     return None;
                 }
@@ -1623,8 +1675,9 @@ mod tests {
         sim.answer(ReadKind::Pause, outcome);
         sim.signal(Signal::Caret);
         sim.tick(Duration::from_millis(25));
-        assert_eq!(sim.finished[0].before.as_deref(), Some("\u{276F}\u{a0}"));
-        assert_eq!(sim.finished[0].after, "\u{276F}\u{a0}ab\n  c");
+        // The chat's bare mark is not stored.
+        assert_eq!(sim.finished[0].before.as_deref(), Some(""));
+        assert_eq!(sim.finished[0].after, "ab\n  c");
     }
 
     #[test]
@@ -1656,10 +1709,7 @@ mod tests {
         );
         assert_eq!(sim.finished.len(), 2);
         assert_eq!(sim.finished[1].before, None);
-        assert_eq!(
-            sim.finished[1].after,
-            "\u{276F}\u{a0}a long, first row\n  b"
-        );
+        assert_eq!(sim.finished[1].after, "a long, first row\n  b");
         assert_eq!(sim.finished[1].detail.ended, Ended::Enter);
         // A pause forgets it.
         sim.tracker.discard();
@@ -1684,7 +1734,55 @@ mod tests {
         sim.signal(Signal::Caret);
         sim.tick(Duration::from_millis(25));
         assert_eq!(sim.finished[0].before, None);
-        assert_eq!(sim.finished[0].after, "\u{276F}\u{a0}first row\n  secxond");
+        assert_eq!(sim.finished[0].after, "first row\n  secxond");
+    }
+
+    #[test]
+    fn a_mark_pasted_into_a_wrapped_input_keeps_the_rows_above_it() {
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        let empty = "out\r\n\u{276F}\u{a0}\u{2038}\r\n──────\r\nstatus";
+        sim.answer(ReadKind::Settle, window_with(FIELD, empty, None));
+        // Clicked into the second row, whose pasted text holds a `❯`.
+        sim.signal(Signal::Caret);
+        let moved = "out\r\n\u{276F}\u{a0}first row\r\n  a \u{276F} b\u{2038}\r\n──────\r\nstatus";
+        let outcome = window_with(FIELD, moved, sim.tracker.prompt().map(|(_, p)| p));
+        sim.answer(ReadKind::Settle, outcome);
+        sim.type_keys(1);
+        let edited =
+            "out\r\n\u{276F}\u{a0}first row\r\n  a \u{276F} bc\u{2038}\r\n──────\r\nstatus";
+        let outcome = window_with(FIELD, edited, sim.tracker.prompt().map(|(_, p)| p));
+        sim.answer(ReadKind::Pause, outcome);
+        sim.signal(Signal::Caret);
+        sim.tick(Duration::from_millis(25));
+        assert_eq!(sim.finished[0].after, "first row\n  a \u{276F} bc");
+    }
+
+    #[test]
+    fn only_a_bare_mark_prompt_is_left_out_of_a_stored_edit() {
+        for (empty, typed, after) in [
+            ("> \u{2038}", "> hi\u{2038}", "hi"),
+            ("$ \u{2038}", "$ ls\u{2038}", "ls"),
+            // A mark followed by more marks or text is not a bare prompt.
+            (">>> \u{2038}", ">>> print(1)\u{2038}", ">>> print(1)"),
+            ("$\u{2038}", "$VAR\u{2038}", "$VAR"),
+            ("PS C:\\> \u{2038}", "PS C:\\> ls\u{2038}", "PS C:\\> ls"),
+            (
+                "me@host:~$ \u{2038}",
+                "me@host:~$ ls\u{2038}",
+                "me@host:~$ ls",
+            ),
+        ] {
+            let mut sim = Sim::new();
+            sim.signal(Signal::Caret);
+            sim.answer(ReadKind::Settle, window(FIELD, empty));
+            sim.type_keys(2);
+            let outcome = window_with(FIELD, typed, sim.tracker.prompt().map(|(_, p)| p));
+            sim.answer(ReadKind::Pause, outcome);
+            sim.signal(Signal::Caret);
+            sim.tick(Duration::from_millis(25));
+            assert_eq!(sim.finished[0].after, after, "{typed}");
+        }
     }
 
     #[test]
@@ -1720,10 +1818,32 @@ mod tests {
         let chat = remembered(prompt("\u{276F}", Some("──────")));
         let shell = "\u{276F}\u{a0}question\r\nreply\r\nPS C:\\> ls\u{2038}\r\nmore";
         assert_eq!(cut(shell, Some(&chat)).text, "PS C:\\> ls");
-        // So is a wrapped row of the chat's own input with a mark before
-        // the caret: only that row is kept.
+        // A wrapped row of the chat's own input with a mark typed or pasted
+        // before the caret is still cut at the chat's prompt while its
+        // footer is below: the rows above it are kept.
         let wrapped = "\u{276F}\u{a0}a\r\n  echo x > y\u{2038}\r\n──────";
-        assert_eq!(cut(wrapped, Some(&chat)).text, "  echo x > y");
+        assert_eq!(
+            cut(wrapped, Some(&chat)).text,
+            "\u{276F}\u{a0}a\n  echo x > y"
+        );
+        let pasted = "\u{276F}\u{a0}first\r\n  then \u{276F} more\u{2038}\r\n  last\r\n──────";
+        assert_eq!(
+            cut(pasted, Some(&chat)).text,
+            "\u{276F}\u{a0}first\n  then \u{276F} more\n  last"
+        );
+        // Without its footer below, or its prompt above, it is not.
+        let unframed = "\u{276F}\u{a0}a\r\n  echo x > y\u{2038}\r\nmore";
+        assert_eq!(cut(unframed, Some(&chat)).text, "  echo x > y");
+        let no_start = "a\r\n  echo x > y\u{2038}\r\n──────";
+        assert_eq!(cut(no_start, Some(&chat)).text, "  echo x > y");
+        // Nor from a prompt row of the transcript above the input's own
+        // border (a menu row drawn under it): only the caret's row.
+        let menu = "\u{276F}\u{a0}q\r\nreply\r\n──────\r\n  1 > yes\u{2038}\r\n──────";
+        assert_eq!(cut(menu, Some(&chat)).text, "  1 > yes");
+        // An input under its own border still keeps all its rows.
+        let boxed =
+            "\u{276F}\u{a0}q\r\nreply\r\n──────\r\n\u{276F}\u{a0}a\r\n  b > c\u{2038}\r\n──────";
+        assert_eq!(cut(boxed, Some(&chat)).text, "\u{276F}\u{a0}a\n  b > c");
         // A prompt learnt for the open edit itself is still used.
         let open = prompt("\u{276F}", None);
         assert_eq!(

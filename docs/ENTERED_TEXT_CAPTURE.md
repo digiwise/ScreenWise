@@ -80,11 +80,15 @@ they move on, store it.**
   pauses, a read fails or is given up, or capture stops. It is never used
   for a caret line with a prompt mark of its own before the caret that
   differs from it (another program's, such as the shell after a chat app
-  exits on Ctrl+D, but also a wrapped row holding `>`, `$` or `->` before
-  the caret, which then keeps only that row). An edit that starts from it
+  exits on Ctrl+D), unless its input is still framed by it: its footer is
+  below the caret and a line above the caret starts with it, so a wrapped
+  chat row holding a typed or pasted `>`, `❯`, `$` or `->` before the caret
+  keeps the rows above it. Without a footer (a shell prompt) such a row
+  keeps only itself. An edit that starts from it
   keeps that rule for all its reads. The input runs from the nearest line
-  above the caret that starts with the prompt (within 50 lines; else the caret's line)
-  through the caret's line, so a wrapped or pasted command over several
+  above the caret that starts with the prompt (within 50 lines, and not
+  above a row equal to its footer, which a chat app also draws above its
+  input; else the caret's line) through the caret's line, so a wrapped or pasted command over several
   lines or a long pasted prompt is kept and the output above it is not. A
   prompt, the open edit's or remembered, is only used for reads of the field
   it was learnt in. Rows below the caret are kept only down to the prompt's
@@ -99,6 +103,13 @@ they move on, store it.**
   with its caret right after its prompt and no input, never while output may
   still be below a prompt; and a "before" read another way (a paragraph read
   of a small terminal buffer) is never paired with a line window's "after".
+  When an edit from a line window is stored, a prompt that is only a mark
+  (`>`, `❯`, `$`: a chat app's) is left out of its first row with one space
+  after it, when a space or the row's end follows it (`>>>` and `$VAR` stay);
+  a prompt with more before its mark (`PS C:\Users\me>`, `me@host:~$`) is
+  kept, since it says where a command ran. An edit that only adds spaces
+  after a bare mark is then not stored. A small terminal buffer read as
+  paragraphs has no prompt, so its mark stays.
   A window without a known caret is not kept. Source code
   `text_pattern_lines`; a window over 64 K UTF-16 units is discarded
   (`too_large`).
@@ -358,7 +369,10 @@ the UIA breaker metrics.
   edit, an edit begun inside a wrapped input (on its prompt row or a row
   below), the remembered prompt forgotten at Enter and relearnt, and not
   used for a caret line with another prompt (a shell after Ctrl+D, a row
-  with `>`), keys added after the last read and to an edit never read, keys
+  with `>` but no footer below, no prompt row above or only one above the
+  input's border) but used for a framed chat row holding a mark (also end
+  to end), a bare-mark prompt left out of a stored edit and a shell prompt,
+  `>>>` and `$VAR` kept, keys added after the last read and to an edit never read, keys
   that arrived during the read added unless they show, keys added before
   text the "before" already had (mid-line), and not added (a key without a
   character, another focus, text after the caret such as an inline
@@ -415,7 +429,12 @@ the UIA breaker metrics.
   nearest line starting with the old prompt and may keep that program's
   output; a shell command wrapped below the caret keeps only its rows up to the
   caret's; a chat app's menu row drawn with its prompt mark (an option
-  picker) is taken as the prompt; a pasted or output line that starts with
+  picker) is taken as the prompt; a row with another mark under a chat
+  app's footer is cut at the nearest row starting with the chat's prompt
+  above it, up to a row equal to the footer, which may be reply output when
+  the app draws no border above its input; a prompt mark typed with no
+  space after it (`>hello`) or a space typed first after a bare mark loses
+  that space when stored; a pasted or output line that starts with
   the prompt's text (`> quote` under a bare `>` prompt) starts the kept text
   there; a very long word-processor paragraph is read as its caret line
   (visual line) with no "before".
