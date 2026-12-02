@@ -2557,18 +2557,31 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         event.element = element;
                         try_send_ui_event(&s.tx, event);
 
-                        // Queue ElementFromPoint request for precise element context
-                        if s.config.capture_context {
+                        // Queue ElementFromPoint request for precise element context.
+                        // It records the window in front and the app named above so
+                        // the later lookup is dropped if either has changed; a click
+                        // with no app gets no lookup.
+                        let window = if s.config.capture_context {
+                            GetForegroundWindow()
+                        } else {
+                            HWND::default()
+                        };
+                        if let (Some(app_name), false) = (app_name, window.is_invalid()) {
+                            let req = ClickElementRequest {
+                                x,
+                                y,
+                                timestamp,
+                                window: window.0 as isize,
+                                app_name,
+                            };
                             // try_lock when prioritize_input_latency is set. If contended,
                             // skip queueing — better than stalling the hook.
                             if s.config.prioritize_input_latency {
                                 if let Some(mut q) = s.click_queue.try_lock() {
-                                    q.push(ClickElementRequest { x, y, timestamp });
+                                    q.push(req);
                                 }
                             } else {
-                                s.click_queue
-                                    .lock()
-                                    .push(ClickElementRequest { x, y, timestamp });
+                                s.click_queue.lock().push(req);
                             }
                         }
                     }
@@ -5378,6 +5391,38 @@ mod tests {
             assert!(state.text_buf.is_empty());
             assert!(content_rx.is_empty());
             assert!(feed.is_typing());
+        }
+    }
+
+    #[test]
+    fn a_click_lookup_records_the_clicked_window_and_app_or_is_not_queued() {
+        for (capture_context, app) in [(true, Some("test")), (true, None), (false, Some("test"))] {
+            let (tx, _rx) = crossbeam_channel::bounded(64);
+            let (mut state, _content_rx) = make_test_state(tx, "");
+            state.config.capture_clicks = true;
+            state.config.capture_context = capture_context;
+            *state.current_app.lock() = app.map(Into::into);
+            let queue = state.click_queue.clone();
+            HOOK_STATE.with(|slot| *slot.borrow_mut() = Some(Box::new(state)));
+            // Invoke the callback directly; this does not inject user input.
+            let click = MSLLHOOKSTRUCT::default();
+            unsafe {
+                mouse_hook_proc(
+                    HC_ACTION as i32,
+                    WPARAM(WM_LBUTTONDOWN as usize),
+                    LPARAM(&click as *const _ as isize),
+                );
+            }
+            HOOK_STATE.with(|slot| slot.borrow_mut().take());
+            let queued = std::mem::take(&mut *queue.lock());
+            if !(capture_context && app.is_some()) {
+                assert!(queued.is_empty());
+            }
+            // With no foreground window (a service session) nothing is queued.
+            for req in queued {
+                assert_eq!(req.app_name, "test");
+                assert_ne!(req.window, 0);
+            }
         }
     }
 

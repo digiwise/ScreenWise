@@ -213,7 +213,10 @@ Callers on Windows:
   (its keystrokes were already discarded by the hook);
 - click context: read only when the click lies inside the foreground window
   and that window passes the gate (no `WindowFromPoint`, which messages the
-  window);
+  window). The lookup runs after the click, so it is also dropped unless the
+  window in front at the click is still in front and still belongs to the app
+  the click's row names, and a click with no app gets no lookup. A topmost
+  window of another app covering the point is not detected;
 - focused element after a tree capture: read only while focus is still the
   window that passed the filters;
 - clipboard text: read only when the clipboard owner's process passes the

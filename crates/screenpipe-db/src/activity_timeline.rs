@@ -8,7 +8,16 @@
 //! pure: it reads only the fields of the rows it is given. A missing app,
 //! title or element label stays `None`; nothing is inferred from neighbouring
 //! events except where a rule below says two stored rows describe the same
-//! focus change (same non-null app, within [`FOCUS_JOIN_MAX_GAP`]). Rows
+//! focus change (same non-null app, within [`FOCUS_JOIN_MAX_GAP`]) or the
+//! same click. On Windows a click may be stored in two halves with one
+//! timestamp: the hook's row (app; an element only if it attached the focused
+//! one) and the element lookup's row (element, no app). An instant holding
+//! exactly one unlabelled hook row, exactly one element row and no privacy
+//! notice becomes one click entry with the app and the element; a hook row
+//! that already has an element is not joined. The lookup runs after the
+//! click; the recorder keeps its element only while the window in front at the
+//! click is still in front and belongs to the row's app, but rows stored by
+//! earlier builds lack that check. Apart from that join, rows
 //! without an app are never merged, collapsed, joined or folded, and no entry
 //! spans a `privacy_notice` row.
 //!
@@ -267,10 +276,59 @@ fn fold_typing_into_edits(rows: &[TimelineEventRow]) -> (Vec<bool>, Vec<u32>) {
     (folded, edit_counts)
 }
 
+fn is_labelled(r: &TimelineEventRow) -> bool {
+    r.element_role.is_some() || r.element_name.is_some()
+}
+
+impl TimelineEntry {
+    fn is_labelled(&self) -> bool {
+        self.element_role.is_some() || self.element_name.is_some()
+    }
+}
+
+/// The two stored halves of one Windows click: the hook's row (app, no
+/// element) and the element lookup's row (element, no app), which reuses the
+/// hook's timestamp. An instant's halves are paired only when it holds exactly
+/// one of each and no privacy notice; anything else stays unpaired. Returns
+/// each paired row's partner.
+fn pair_click_halves(rows: &[TimelineEventRow]) -> Vec<Option<usize>> {
+    let mut partner = vec![None; rows.len()];
+    let mut from = 0;
+    while from < rows.len() {
+        let ts = rows[from].timestamp;
+        let to = from + rows[from..].partition_point(|r| r.timestamp == ts);
+        let instant = from..to;
+        from = to;
+        if rows[instant.clone()]
+            .iter()
+            .any(|r| r.event_type == "privacy_notice")
+        {
+            continue;
+        }
+        let only = |half: fn(&TimelineEventRow) -> bool| {
+            let mut found = instant
+                .clone()
+                .filter(|&i| rows[i].event_type == "click" && half(&rows[i]));
+            match (found.next(), found.next()) {
+                (Some(i), None) => Some(i),
+                _ => None,
+            }
+        };
+        let hook = only(|r| r.app_name.is_some() && !is_labelled(r));
+        let element = only(|r| r.app_name.is_none() && is_labelled(r));
+        if let (Some(h), Some(e)) = (hook, element) {
+            partner[h] = Some(e);
+            partner[e] = Some(h);
+        }
+    }
+    partner
+}
+
 /// Merge raw rows (ascending by timestamp) into entries in emission order,
 /// each with the index of its anchor: the first stored row it is built from.
 fn build_anchored(rows: &[TimelineEventRow]) -> Vec<(usize, TimelineEntry)> {
     let (folded, edit_counts) = fold_typing_into_edits(rows);
+    let click_partner = pair_click_halves(rows);
 
     let mut out: Vec<(usize, TimelineEntry)> = Vec::new();
     // Index into `out` of the open run that later rows may extend.
@@ -284,26 +342,33 @@ fn build_anchored(rows: &[TimelineEventRow]) -> Vec<(usize, TimelineEntry)> {
         }
         match r.event_type.as_str() {
             "click" => {
+                // A joined click is emitted at its first half; the second is
+                // part of that entry and leaves every run as it is.
+                let partner = click_partner[i];
+                if partner.is_some_and(|p| p < i) {
+                    continue;
+                }
                 open_typing = None;
-                let unlabelled = r.element_role.is_none() && r.element_name.is_none();
-                if unlabelled && r.app_name.is_some() {
+                let (hook, element) = match partner {
+                    Some(p) if r.app_name.is_some() => (r, &rows[p]),
+                    Some(p) => (&rows[p], r),
+                    None => (r, r),
+                };
+                if !is_labelled(element) && r.app_name.is_some() {
                     if let Some(c) = open_click {
                         let prev = &mut out[c].1;
-                        if prev.element_role.is_none()
-                            && prev.element_name.is_none()
-                            && prev.app == r.app_name
-                        {
+                        if !prev.is_labelled() && prev.app == r.app_name {
                             prev.end = r.timestamp;
                             prev.count += 1;
                             continue;
                         }
                     }
                 }
-                let mut e = point(TimelineKind::Click, r);
+                let mut e = point(TimelineKind::Click, hook);
                 e.title = None;
                 e.text = None;
-                e.element_role = r.element_role.clone();
-                e.element_name = r.element_name.clone();
+                e.element_role = element.element_role.clone();
+                e.element_name = element.element_name.clone();
                 out.push((i, e));
                 open_click = Some(out.len() - 1);
             }
@@ -673,6 +738,158 @@ mod tests {
         assert!(e.iter().all(|x| x.count == 1 && x.app.is_none()));
         assert_eq!(e[2].text.as_deref(), Some("a"));
         assert_eq!(e[3].text.as_deref(), Some("b"));
+    }
+
+    /// The element lookup's half of a click: element, no app.
+    fn element_half(ts: &str, role: &str, name: &str) -> TimelineEventRow {
+        let mut r = row("click", ts, None);
+        r.element_role = Some(role.into());
+        r.element_name = Some(name.into());
+        r
+    }
+
+    #[test]
+    fn the_two_halves_of_a_click_join_in_either_order() {
+        let rows = vec![
+            click("10:00:00", "a", None, None),
+            key("10:00:00", Some("a")),
+            element_half("10:00:00", "Button", "Save"),
+            element_half("10:00:01", "Tab", "Home"),
+            click("10:00:01", "b", None, None),
+            // Joined, so it is not folded into the unlabelled run after it.
+            click("10:00:02", "b", None, None),
+        ];
+        let e = build_timeline(&rows);
+        let got: Vec<_> = e
+            .iter()
+            .map(|x| {
+                (
+                    x.kind,
+                    x.start,
+                    x.app.as_deref(),
+                    x.element_name.as_deref(),
+                    x.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (K::Click, t("10:00:00"), Some("a"), Some("Save"), 1),
+                (K::Typing, t("10:00:00"), Some("a"), None, 1),
+                (K::Click, t("10:00:01"), Some("b"), Some("Home"), 1),
+                (K::Click, t("10:00:02"), Some("b"), None, 1),
+            ]
+        );
+        assert_eq!(e[0].element_role.as_deref(), Some("Button"));
+        assert_eq!(e[2].element_role.as_deref(), Some("Tab"));
+    }
+
+    #[test]
+    fn click_halves_stay_apart_unless_the_instant_is_unambiguous() {
+        let rows = vec![
+            // Different instants.
+            click("10:00:00", "a", None, None),
+            element_half("10:00:01", "Button", "Late"),
+            // Two hook halves at one instant.
+            click("10:00:02", "a", None, None),
+            click("10:00:02", "b", None, None),
+            element_half("10:00:02", "Button", "Which"),
+            // A privacy notice at the instant.
+            click("10:00:03", "a", None, None),
+            notice("10:00:03"),
+            element_half("10:00:03", "Button", "Paused"),
+            // A hook half that already has an element.
+            click("10:00:04", "a", Some("Edit"), Some("Focused")),
+            element_half("10:00:04", "Button", "Point"),
+        ];
+        let e = build_timeline(&rows);
+        let got: Vec<_> = e
+            .iter()
+            .map(|x| (x.kind, x.app.as_deref(), x.element_name.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (K::Click, Some("a"), None),
+                (K::Click, None, Some("Late")),
+                (K::Click, Some("a"), None),
+                (K::Click, Some("b"), None),
+                (K::Click, None, Some("Which")),
+                (K::Click, Some("a"), None),
+                (K::PrivacyNotice, None, None),
+                (K::Click, None, Some("Paused")),
+                (K::Click, Some("a"), Some("Focused")),
+                (K::Click, None, Some("Point")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_joined_clicks_second_half_does_not_break_a_typing_run() {
+        let rows = vec![
+            click("10:00:00", "a", None, None),
+            key("10:00:00", Some("a")),
+            element_half("10:00:00", "Button", "Save"),
+            key("10:00:05", Some("a")),
+        ];
+        let e = build_timeline(&rows);
+        let got: Vec<_> = e.iter().map(|x| (x.kind, x.count)).collect();
+        assert_eq!(got, vec![(K::Click, 1), (K::Typing, 2)]);
+    }
+
+    #[test]
+    fn click_halves_join_on_role_alone_but_not_with_two_element_halves() {
+        let mut role_only = element_half("10:00:01", "Button", "");
+        role_only.element_name = None;
+        let rows = vec![
+            // An unlabelled run before a joined click is not extended by it.
+            click("10:00:00", "a", None, None),
+            click("10:00:01", "a", None, None),
+            role_only,
+            // One hook half and two element halves at one instant.
+            click("10:00:02", "a", None, None),
+            element_half("10:00:02", "Button", "One"),
+            element_half("10:00:02", "Button", "Two"),
+        ];
+        let e = build_timeline(&rows);
+        let got: Vec<_> = e
+            .iter()
+            .map(|x| {
+                (
+                    x.app.as_deref(),
+                    x.element_role.as_deref(),
+                    x.element_name.as_deref(),
+                    x.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("a"), None, None, 1),
+                (Some("a"), Some("Button"), None, 1),
+                (Some("a"), None, None, 1),
+                (None, Some("Button"), Some("One"), 1),
+                (None, Some("Button"), Some("Two"), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn joined_click_halves_page_as_one_entry() {
+        let rows = vec![
+            click("10:00:00", "a", None, None),
+            element_half("10:00:00", "Button", "One"),
+            element_half("10:00:01", "Button", "Two"),
+            click("10:00:01", "a", None, None),
+            click("10:00:02", "a", None, None),
+            element_half("10:00:02", "Button", "Three"),
+        ];
+        let pages = all_pages(&rows, 1);
+        assert!(pages.iter().all(|p| p.entries.len() == 1));
+        assert_eq!(flat(&pages), build_timeline(&rows));
+        assert_eq!(flat(&pages).len(), 3);
     }
 
     #[test]

@@ -2321,6 +2321,11 @@ pub struct ClickElementRequest {
     pub x: i32,
     pub y: i32,
     pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// The foreground window when the click happened (raw `HWND` value).
+    pub window: isize,
+    /// The app the click's own row names; the element is kept only if that
+    /// window still belongs to this app (see `click_target_check`).
+    pub app_name: String,
 }
 
 /// UIA context holding COM objects (single-thread only, not Send)
@@ -4681,9 +4686,13 @@ pub fn run_uia_thread(
                 break;
             }
             // Native identity first: never call into an excluded application.
-            if !click_target_allowed(&config, req.x, req.y) {
-                crate::uia_breaker::note_exclusion_skip();
-                continue;
+            match click_target_check(&config, &req) {
+                ClickTarget::Allowed => {}
+                ClickTarget::Elsewhere => continue,
+                ClickTarget::Excluded => {
+                    crate::uia_breaker::note_exclusion_skip();
+                    continue;
+                }
             }
             if let Some(ctx) = uia.element_from_point(req.x, req.y) {
                 match element_tx.try_send((req, ctx)) {
@@ -4892,22 +4901,70 @@ pub(crate) fn uia_target_allowed(config: &UiCaptureConfig, hwnd: HWND) -> bool {
     config.may_contact(&[&raw_name, &effective], title.as_deref())
 }
 
-/// A click's UIA context is read only when the click lies inside the current
-/// foreground window and that window may be inspected. Clicks elsewhere
-/// (another window, an owned popup outside it) get no context.
-fn click_target_allowed(config: &UiCaptureConfig, x: i32, y: i32) -> bool {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let foreground = unsafe { GetForegroundWindow() };
-    let mut rect = RECT::default();
-    if foreground.is_invalid() || unsafe { GetWindowRect(foreground, &mut rect) }.is_err() {
-        return false;
-    }
-    x >= rect.left
+/// Whether a click's UIA context may be read (see [`click_target_check`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ClickTarget {
+    Allowed,
+    /// The clicked window is no longer in front, no longer the click's app,
+    /// or the click lies outside it.
+    Elsewhere,
+    /// The window in front may not be inspected.
+    Excluded,
+}
+
+/// The click's window and app as recorded by the hook still describe the
+/// window in front (`foreground`, its `rect`, `pid` and effective app name),
+/// and the click lies inside it.
+fn click_window_matches(
+    req: &ClickElementRequest,
+    foreground: isize,
+    rect: windows::Win32::Foundation::RECT,
+    pid: u32,
+    effective_app: &str,
+) -> bool {
+    let (x, y) = (req.x, req.y);
+    foreground != 0
+        && foreground == req.window
+        && pid != 0
+        && effective_app == req.app_name
+        && x >= rect.left
         && x < rect.right
         && y >= rect.top
         && y < rect.bottom
-        && uia_target_allowed(config, foreground)
+}
+
+/// A click's UIA context is read only when the window that was in front at
+/// the click is still in front and still belongs to the app the click's row
+/// names, the click lies inside it, and it may be inspected. The lookup runs
+/// after the click, so without the first two checks it could describe a
+/// window or app that replaced the clicked one. Clicks elsewhere (another
+/// window, an owned popup outside it) get no context. No `WindowFromPoint`,
+/// which messages the window under the point.
+fn click_target_check(config: &UiCaptureConfig, req: &ClickElementRequest) -> ClickTarget {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return ClickTarget::Elsewhere;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(foreground, &mut rect) }.is_err() {
+        return ClickTarget::Elsewhere;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+    let effective_app = if pid == 0 {
+        String::new()
+    } else {
+        super::windows::get_effective_app_name(foreground, pid)
+    };
+    if !click_window_matches(req, foreground.0 as isize, rect, pid, &effective_app) {
+        ClickTarget::Elsewhere
+    } else if !uia_target_allowed(config, foreground) {
+        ClickTarget::Excluded
+    } else {
+        ClickTarget::Allowed
+    }
 }
 
 /// Get window info (app name, title, pid) from HWND
@@ -6721,6 +6778,8 @@ mod tests {
             x: 12,
             y: 34,
             timestamp: Utc::now(),
+            window: 0,
+            app_name: "synthetic.exe".into(),
         }]));
         let original_capture_time = Instant::now() - Duration::from_secs(5);
         let mut last_capture_time = original_capture_time;
@@ -6740,6 +6799,41 @@ mod tests {
             &click_queue,
             &mut last_capture_time
         ));
+    }
+
+    #[test]
+    fn click_context_needs_the_clicked_window_and_app_still_in_front() {
+        use windows::Win32::Foundation::RECT;
+        let req = |x, y| ClickElementRequest {
+            x,
+            y,
+            timestamp: Utc::now(),
+            window: 7,
+            app_name: "a.exe".into(),
+        };
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 50,
+        };
+        assert!(click_window_matches(&req(10, 10), 7, rect, 42, "a.exe"));
+        // Another window, or none, is in front.
+        assert!(!click_window_matches(&req(10, 10), 8, rect, 42, "a.exe"));
+        assert!(!click_window_matches(&req(10, 10), 0, rect, 42, "a.exe"));
+        // The window now belongs to another app, or to no known process.
+        assert!(!click_window_matches(&req(10, 10), 7, rect, 42, "b.exe"));
+        assert!(!click_window_matches(&req(10, 10), 7, rect, 0, "a.exe"));
+        // The right and bottom edges are outside the window.
+        assert!(click_window_matches(&req(99, 49), 7, rect, 42, "a.exe"));
+        assert!(!click_window_matches(&req(100, 10), 7, rect, 42, "a.exe"));
+        assert!(!click_window_matches(&req(10, 50), 7, rect, 42, "a.exe"));
+        assert!(!click_window_matches(&req(-1, 10), 7, rect, 42, "a.exe"));
+        // An unidentified app ("Unknown") can match here; the inspection gate
+        // (`uia_target_allowed`) refuses it afterwards.
+        let mut unknown = req(10, 10);
+        unknown.app_name = "Unknown".into();
+        assert!(click_window_matches(&unknown, 7, rect, 42, "Unknown"));
     }
 
     #[test]
@@ -7253,10 +7347,15 @@ mod tests {
         println!("Total snapshots in 3s: {}", snapshot_count);
 
         // Test click element queue processing
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
         click_queue.lock().push(ClickElementRequest {
             x: 500,
             y: 500,
             timestamp: Utc::now(),
+            window: foreground.0 as isize,
+            app_name: crate::platform::windows::get_effective_app_name(foreground, pid),
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
 
