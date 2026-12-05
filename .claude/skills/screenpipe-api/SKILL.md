@@ -1,21 +1,21 @@
 ---
 name: screenpipe-api
-description: Query the user's screen recordings, audio, UI elements, usage analytics, owned browser, and persistent memories via the local Screenpipe REST API at localhost:3030.
+description: Query the user's data via the local screenpipe REST API at localhost:3030 — screen recordings, audio, UI elements, usage analytics, and the user's persistent memory store. Use when the user asks about their screen activity, meetings, apps, productivity, media export, retranscription, OR when they ask to save / remember / store / note information so it can be retrieved later (POST /memories — survives across sessions and is queryable by Claude/external agents via the same API).
 ---
 
 # Screenpipe API
 
-Local REST API at `http://localhost:3030`. Full reference (60+ endpoints): https://docs.screenpi.pe/llms-full.txt
+Local REST API at `http://localhost:3030`.
 
 ## Authentication
 
-**ALL requests require authentication.** Add the auth header to every curl call:
+All requests except the minimal `/health` readiness probe require the bearer token. Add the auth header to every protected curl call:
 
 ```bash
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/..."
 ```
 
-The `$SCREENPIPE_LOCAL_API_KEY` env var is already set in your environment. Without it you get 403. The only exception is `/health` (no auth needed).
+The `$SCREENPIPE_LOCAL_API_KEY` env var is already set in your environment. Unauthenticated `/health` returns only a minimal readiness body (`{"status":"ok","status_code":200,"message":"API ready"}`); detailed health needs the token. Without the token, protected endpoints return 403.
 
 ## Context Window Protection
 
@@ -23,7 +23,23 @@ API responses can be large. Always write curl output to a file first (`curl ... 
 
 ---
 
-## 1. Search — `GET /search`
+## 1. Activity Summary — `GET /activity-summary`
+
+Default broad-context call. Bundles apps, windows, key_texts, audio, edited_files, recording health, top memories, deduped screen+audio snippets, and a `data_status` + `query_status` + `guidance` triple.
+
+```bash
+curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/activity-summary?start_time=30m%20ago&end_time=now"
+```
+
+Required: `start_time`, `end_time`. Optional: `app_name`, `q` (filters memories+snippets, drives `query_status`), `include_recording|memories|snippets|guidance=false` (each defaults true — disable to slim), `max_snippets` (8/12), `max_snippet_chars` (500/1200), `max_memories` (5/20).
+
+`data_status` ∈ `ok|empty_but_recording|no_capture_in_range|not_recording`. Check before claiming "no activity". `query_status` ∈ `not_requested|matched|no_query_matches`. `guidance.next_best_query` is a ready-to-show hint when empty. Escalate to `/search` only for verbatim quotes / frame_ids.
+
+---
+
+## 2. Search — `GET /search`
+
+Use when `/activity-summary` says `ok` but you need verbatim quotes, media paths, frame IDs, or a specific content match.
 
 ```bash
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/search?q=QUERY&content_type=all&limit=10&start_time=1h%20ago"
@@ -34,8 +50,8 @@ curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `q` | string | No | Keywords. Do NOT use for audio searches — transcriptions are noisy, q filters too aggressively. |
-| `content_type` | string | No | `all` (default), `accessibility`, `audio`, `input`, `ocr`, `memory`. Screen text is primarily captured via the OS accessibility tree (`accessibility`); OCR is a fallback for apps without accessibility support (games, remote desktops). Use `all` unless you need a specific modality. |
-| `limit` | integer | No | Max 1-20. Default: 10 |
+| `content_type` | string | No | `all` (default), `accessibility`, `audio`, `input`, `ocr`, `memory`. Screen text is primarily captured via the OS accessibility tree (`accessibility`); OCR is a fallback for apps without accessibility support (videos, games, remote desktops). Use `all` unless you need a specific modality. |
+| `limit` | integer | No | Default: 20. Keep small (≤20) to protect context. |
 | `offset` | integer | No | Pagination. Default: 0 |
 | `start_time` | ISO 8601 or relative | **Yes** | Accepts `2024-01-15T10:00:00Z` or `16h ago`, `2d ago`, `30m ago` |
 | `end_time` | ISO 8601 or relative | No | Defaults to now. Accepts `now`, `1h ago` |
@@ -46,26 +62,6 @@ curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030
 | `tags` | string | No | Comma-separated; return only items carrying ALL of them (e.g. `person:ada,project:atlas`). Works for screen/audio and, with `content_type=memory`, memories. See Tags below. |
 | `max_content_length` | integer | No | Truncate each result's text (middle-truncation) |
 
-### Progressive Disclosure
-
-Don't jump to heavy `/search` calls. Escalate:
-
-| Step | Endpoint | When |
-|------|----------|------|
-| 0 | `GET /memories?q=...` | **Always query first/in parallel** — highest signal, lowest cost |
-| 1 | `GET /activity-summary?start_time=...&end_time=...` | Broad questions ("what was I doing?", "which apps?") |
-| 2 | `GET /search?...` | Need specific content |
-| 3 | `GET /elements?...` or `GET /frames/{id}/context` | UI structure, buttons, links |
-| 4 | `GET /frames/{frame_id}` (PNG) | Visual context needed |
-
-Decision tree:
-- "What was I doing?" → Step 1 only
-- "Summarize my meeting" → Step 2 with `content_type=audio`, NO q param. Add `content_type=all` for screen context.
-- "How long on X?" → Step 1 (`/activity-summary` → `total_active_minutes` for the whole range, plus per-app/window `minutes`)
-- "Which apps today?" → Step 1 (do NOT use frame counts or raw SQLite)
-- "What button did I click?" → Step 3 (`/elements` with role=AXButton)
-- "Show me what I saw" → Step 2 (find frame_id) → Step 4
-
 ### Tags — linking people, projects, topics
 
 Tags are a shared label layer across screen, audio, and memories under one string namespace. Use namespaced tags: `person:ada`, `project:atlas`, `topic:pricing`. Two items sharing a tag are connected.
@@ -74,16 +70,15 @@ Tags are a shared label layer across screen, audio, and memories under one strin
 - Add to a memory: include `tags` in `POST /memories` (or `PUT /memories/{id}`).
 - Retrieve by tag: `GET /search?tags=person:ada&start_time=30d%20ago` (screen+audio), or add `content_type=memory` for memories. Multiple tags AND together; matching is exact, not substring.
 
-Frames are pruned by retention, so for a durable link tag a memory (memories also carry `created_at` and a `frame_id` back to the moment). To pull everything about a person across time: one call for captures (`content_type=all&tags=person:ada`) plus one for facts (`content_type=memory&tags=person:ada`).
+Frames are pruned by retention, so for a durable link tag a memory (memories also carry `created_at` and a `frame_id` back to the moment). Tag frames/audio for short-term recall. To pull everything about a person across time: one call for captures (`content_type=all&tags=person:ada`) plus one for facts (`content_type=memory&tags=person:ada`).
 
 ### Critical Rules
 
 1. **ALWAYS include `start_time`** — queries without time bounds WILL timeout
-2. **Start with 1-2 hour ranges** — expand only if no results
-3. **Use `app_name`** when user mentions a specific app
-4. **Keep `limit` low** (5-10) initially
-5. **"recent"** = 30 min. **"today"** = since midnight. **"yesterday"** = yesterday's range
-6. If timeout, narrow the time range
+2. **Use `app_name`** when user mentions a specific app (this is string contains)
+3. **"recent"** = 30 min. **"today"** = since midnight. **"yesterday"** = yesterday's range
+4. If `/search` is empty, fall back to `/activity-summary` and check `data_status` before saying "no data"
+5. If timeout, narrow the time range
 
 ### Response Format
 
@@ -92,32 +87,11 @@ Frames are pruned by retention, so for a durable link tag a memory (memories als
   "data": [
     {"type": "OCR", "content": {"frame_id": 12345, "text": "...", "timestamp": "...", "app_name": "Chrome", "window_name": "..."}},
     {"type": "Audio", "content": {"chunk_id": 678, "transcription": "...", "timestamp": "...", "speaker": {"name": "John"}}},
-    {"type": "UI", "content": {"id": 999, "text": "Clicked 'Submit'", "timestamp": "...", "app_name": "Safari"}}
+    {"type": "Input", "content": {"id": 999, "timestamp": "...", "event_type": "click", "app_name": "...", "window_title": "...", "text_content": null, "element_role": "Button", "element_name": "Submit"}}
   ],
   "pagination": {"limit": 10, "offset": 0, "total": 42}
 }
 ```
-
-> **Note**: The `"OCR"` type label is used for all screen text results, including text captured via the accessibility tree. Most screen text comes from accessibility, not OCR.
-
----
-
-## 2. Activity Summary — `GET /activity-summary`
-
-```bash
-curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/activity-summary?start_time=1h%20ago&end_time=now"
-```
-
-Returns a rich overview with:
-- **total_active_minutes**: authoritative total active screen time for the whole range (every app, idle gaps excluded). Use this as the grand total / denominator. Do NOT sum `windows[].minutes` (capped at 30) and do NOT open `db.sqlite` to recompute durations — this field already is the answer.
-- **apps**: per-app `minutes` (active time), first/last seen
-- **windows**: every distinct window/tab with title, `browser_url`, and `minutes` spent — the most valuable field for *what* the user worked on (top 30 by time)
-- **key_texts**: one representative text snippet per window context (user input fields prioritized over static page text)
-- **audio_summary.top_transcriptions**: actual transcription text with speaker and timestamp (not just counts)
-
-This is usually enough to answer "what was I doing?" without further searches. Only drill into `/search` if you need verbatim quotes or specific content.
-
-> Use this endpoint for time math. The numbers are computed server-side from frame timestamps — never recompute durations from raw frames, and never ask an LLM to sum minutes (it will drift).
 
 ---
 
@@ -183,7 +157,7 @@ curl -X POST http://localhost:3030/export \
   -d '{"start": "5m ago", "end": "now"}'
 ```
 
-Fields: `start` + `end` (ISO 8601 or relative like `"2h ago"`, `"now"`; `end` defaults to now), OR `meeting_id` to export a whole meeting. Optional `output_path` writes the MP4 to a specific absolute path (e.g. `~/Downloads/clip.mp4`); otherwise it lands in the data dir's `exports/` folder.
+Fields: `start` + `end` (ISO 8601 or relative like `"2h ago"`, `"now"`; `end` defaults to now), OR `meeting_id` to export a whole meeting. Optional `output_path` must be an absolute path that resolves inside the recording data directory's `exports/` folder (or a configured backup directory); any other path, including relative, UNC, WebDAV and device-namespace forms, is refused with 400. Without it the MP4 is named automatically in `exports/`.
 
 Returns `{"output_path": "...", "frame_count": N, "audio_chunk_count": N, "duration_secs": N, "file_size_bytes": N}`. Show `output_path` as an inline code block for playback. Long ranges can take a few minutes.
 
@@ -191,13 +165,13 @@ Returns `{"output_path": "...", "frame_count": N, "audio_chunk_count": N, "durat
 
 Audio files from search results (`file_path`). Common operations:
 ```bash
-ffmpeg -y -i /path/to/audio.mp4 -q:a 2 ~/.screenpipe/exports/output.mp3          # convert
+ffmpeg -y -i /path/to/audio.mp4 -q:a 2 <data-dir>/exports/output.mp3             # convert
 ffmpeg -y -i input.mp4 -ss 00:01:00 -to 00:05:00 -q:a 2 clip.mp3                 # trim
 ffmpeg -y -i input.mp4 -filter:v "setpts=0.5*PTS" -an fast.mp4                    # speed 2x
 ffmpeg -y -i input.mp4 -t 10 -vf "fps=10,scale=640:-1" output.gif                 # GIF
 ```
 
-Always use `-y`, save to `~/.screenpipe/exports/`.
+Always use `-y`. Write outputs into the `exports/` folder of the recording data directory in use (`<data-dir>` above), not a hard-coded home path.
 
 ---
 
@@ -210,7 +184,7 @@ curl -X POST http://localhost:3030/audio/retranscribe \
   -d '{"start": "1h ago", "end": "now"}'
 ```
 
-Optional: `engine` (`whisper-tiny`|`whisper-tiny-quantized`|`whisper-large`|`whisper-large-quantized`|`whisper-large-v3-turbo`|`whisper-large-v3-turbo-quantized`|`qwen3-asr`|`parakeet`|`parakeet-mlx`), `vocabulary` (array of `{"word": "...", "replacement": "..."}` for bias/replacement), `prompt` (topic context for Whisper).
+Optional: `engine` (one of `whisper-tiny`, `whisper-tiny-quantized`, `whisper-large`, `whisper-large-quantized`, `whisper-large-v3-turbo`, `whisper-large-v3-turbo-quantized`, `qwen3-asr`, `parakeet`, `parakeet-mlx`), `vocabulary` (array of `{"word": "...", "replacement": "..."}` for bias/replacement), `prompt` (topic context for Whisper).
 
 Keep ranges short (1h max). Show old vs new transcription.
 
@@ -311,24 +285,7 @@ Common patterns: `GROUP BY date(timestamp)` (daily), `GROUP BY strftime('%H:00',
 
 ---
 
-## 8. Browser Control — `owned-default`
-
-Use the owned browser routes for user-directed navigation, snapshots, and
-interaction. Browser state uses a separate local profile.
-
-```bash
-curl -X POST -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://example.com"}' \
-  http://localhost:3030/connections/browsers/owned-default/navigate
-
-curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" \
-  http://localhost:3030/connections/browsers/owned-default/snapshot
-```
-
----
-
-## 9. Meetings — `GET /meetings`
+## 8. Meetings — `GET /meetings`
 
 ```bash
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/meetings?start_time=1d%20ago&end_time=now&limit=10&offset=0"
@@ -352,7 +309,7 @@ Also available via raw SQL: `SELECT * FROM meetings WHERE meeting_start > dateti
 
 ---
 
-## 10. Speakers — Management & Reassignment
+## 9. Speakers — Management & Reassignment
 
 ```bash
 # Search speakers by name
@@ -411,7 +368,7 @@ When the user says "that was actually Jordan, not Karishma":
 
 ---
 
-## 11. Memories — High-Signal Persistent Knowledge
+## 10. Memories — High-Signal Persistent Knowledge
 
 **Memories are the highest-signal data source in screenpipe.** They contain curated facts, user preferences, decisions, and project context — distilled from hours of screen/audio data. Always check memories when answering questions or building context.
 
@@ -456,7 +413,7 @@ curl -X DELETE -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://local
 
 Parameters for `GET /memories`: `q` (FTS search), `source`, `tags`, `min_importance`, `start_time`, `end_time`, `limit`, `offset`.
 
-Memories also appear in `/search?content_type=memory`.
+Memories also appear in `/search?content_type=memory` (tag filtering applies there too).
 
 ### Creating Memories
 
@@ -464,10 +421,10 @@ When you learn something important about the user (preferences, decisions, proje
 
 ---
 
-## 12. Other Endpoints
+## 11. Other Endpoints
 
 ```bash
-curl http://localhost:3030/health              # Health check
+curl http://localhost:3030/health              # Minimal readiness without a token; detailed health needs the bearer header
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://localhost:3030/audio/list   # Audio devices
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://localhost:3030/vision/list  # Monitors
 ```

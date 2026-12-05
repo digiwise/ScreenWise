@@ -251,10 +251,12 @@ Record each model's source revision, checksum and applicable license; a checksum
 alone does not establish redistribution permission. Do not commit model caches.
 
 After provisioning the local audio files, verify the exact built executable
-without starting capture or downloading anything:
+without starting capture or downloading anything. Paths in this guide assume the
+default `release-local` profile of `-Task RootBuild`; use `target\release\` only
+for an explicit `-BuildProfile release` build.
 
 ```powershell
-.\target\release\screenpipe.exe audio models --output json
+.\target\release-local\screenpipe.exe audio models --output json
 ```
 
 The command checks the pinned Parakeet hashes and initializes the local Silero,
@@ -274,7 +276,7 @@ data is `%USERPROFILE%\.screenpipe`; use a fresh `--data-dir` for tests.
 The matching local API token is retrieved with:
 
 ```powershell
-.\target\release\screenpipe.exe auth token --data-dir '<your-test-directory>'
+.\target\release-local\screenpipe.exe auth token --data-dir '<your-test-directory>'
 ```
 
 Keep that output private. Protected API requests require the bearer token even
@@ -286,7 +288,7 @@ Never disable authentication to repair a test or model configuration problem.
 Developers validating an executable-scoped outbound firewall rule can run:
 
 ```powershell
-.\target\release\screenpipe.exe diagnostic outbound-tcp-probe
+.\target\release-local\screenpipe.exe diagnostic outbound-tcp-probe
 ```
 
 This hidden diagnostic makes exactly one TCP connection attempt to the fixed

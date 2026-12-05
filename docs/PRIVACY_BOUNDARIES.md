@@ -38,7 +38,7 @@ The enabled capture settings determine which of these sources are collected.
 | Screen images | Monitor pixels or a selected window, sometimes with other areas blacked out | Individual-window capture can expose covered portions of that window. |
 | OCR and accessibility | Recognised text, control text, roles, hierarchy and geometry | Accessibility is supplied by the application and can include text outside the visible viewport. |
 | Frame context | App name, title, URL, document context and capture decisions | Titles and application identities can themselves be sensitive. |
-| Input activity | Enabled keyboard, pointer and clipboard records and context | Frame screening does not screen these records. Keyboard and clipboard database capture default to off; their operations can still trigger a screen capture. |
+| Input activity | Enabled keyboard, pointer and clipboard records and context | With content screening on (the default), stored input rows are screened before storage by the same rules as `privacy rescreen` (window rules including credential-file titles, keywords, protected domains and secrets); on Windows they carry no URL, so URL exclusions cannot apply to them. Keyboard and clipboard database capture default to off; their operations can still trigger a screen capture. |
 | Audio and meetings | Enabled microphone/output audio, transcripts and meeting records | Screen exclusions are not a per-application audio isolation mechanism. |
 | Derived content | Searchable records, summaries, chats, exports and caches | Removing source media does not necessarily remove every derivative. |
 
@@ -134,8 +134,10 @@ A salary table, medical discussion or unreleased design may contain none of
 these patterns. OCR can also miss text. A successful screening result therefore
 means no implemented detector fired, not that the content is non-sensitive.
 
-Frame screening does not screen microphone/output recordings, transcripts or
-input rows. Optional background text/image PII workers run after storage and
+Frame screening does not screen microphone/output recordings or transcripts.
+Input rows are screened at storage by input-event rules shared with
+`privacy rescreen` when content screening is enabled, except that Windows input
+rows record no URL, so URL exclusions do not reach them. Optional background text/image PII workers run after storage and
 are separate controls: they cannot promise that original content was never
 stored or read. See [screening behaviour and limits](CONTENT_SCREENING.md).
 
@@ -251,7 +253,8 @@ read/validate/merge paths) are restricted to a small allowlist of local
 directories, and network-share, WebDAV and device-namespace path forms are
 rejected outright regardless of firewall state. An owner can extend that
 allowlist by one further local directory (for example on another disk)
-through the deployment manifest's `backup_directory` setting; nothing else
+through the deployment manifest's `backup_directory` setting (currently a
+manual manifest edit that each redeployment drops); nothing else
 widens it. This closes one specific channel. It is not a claim that
 ScreenWise is leak-proof, fully offline, or otherwise free of egress paths
 outside this one, and it is not validated here by a live network test.

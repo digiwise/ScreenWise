@@ -329,6 +329,10 @@ directory on another disk — without widening that check to arbitrary paths;
 it is still rejected if it is a network/WebDAV/device path form, a
 network-mapped drive, inside the deployed binary directory, or on a drive
 that does not exist.
+`Deploy-ScreenWise.ps1` does not yet accept or preserve this field: it rewrites
+the manifest on every deployment, so a manually added `backup_directory` must
+be re-added after each deployment (otherwise backups fall back to the default
+folder). A deployment parameter that carries it forward is outstanding.
 This narrows one specific channel — paths handed to the local API — and
 nothing more. It does not change what the firewall rule itself can see, it is
 not validated here by a live test, and it is not a claim that data cannot

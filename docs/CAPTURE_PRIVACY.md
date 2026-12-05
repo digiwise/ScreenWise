@@ -975,9 +975,12 @@ one observed large web document a single bulk acquisition blocked for 819 ms and
 its event teardown for 1,331 ms inside the target, while ScreenWise's UIA
 accounting for that process showed 0.4% of one core. A bounded structural probe
 of that window passed 1,500 nodes without finishing. The existing per-window
-breaker limits recurrence but cannot prevent it: it opens on limit-exceeded
-outcomes, so a slow *success* records as healthy, sets no cooldown, and three of
-them reset the failure count.
+breaker limits recurrence but cannot prevent it. When this mode was added it
+opened only on limit-exceeded outcomes, so a slow *success* recorded as healthy
+and reset the failure count. Since 2026-10-20 a walk that returns a tree at or
+over a 400 ms budget is a costly success that extends the window's backoff like
+a failure (the budget is a judgement, measured in ScreenWise's process, not the
+target's; see [UIA load](UIA_TIMING_TRIAL.md)).
 
 What changes when it is on. The walker reports `uia_walk_disabled` after the
 native window-policy checks, so exclusions still decide first and no provider is
@@ -1000,4 +1003,5 @@ things. Verified on a deployed installation only as the absence of hierarchy
 acquisition (`bulk_acquisition_calls` and `hierarchy_structure_acquisitions`
 both 0, only `uia_walk_disabled` recorded) with frames still stored from OCR.
 No live measurement establishes the effect on any application's responsiveness,
-and the breaker's slow-success gap above is unfixed.
+and the 400 ms costly-walk budget that replaced the slow-success gap is itself
+unmeasured.

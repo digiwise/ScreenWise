@@ -5,17 +5,17 @@ description: Query the user's data via the local screenpipe REST API at localhos
 
 # Screenpipe API
 
-Local REST API at `http://localhost:3030`. 
+Local REST API at `http://localhost:3030`.
 
 ## Authentication
 
-All requests except the minimal `/health` liveness probe require authentication. Add the auth header to every protected curl call:
+All requests except the minimal `/health` readiness probe require the bearer token. Add the auth header to every protected curl call:
 
 ```bash
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/..."
 ```
 
-The `$SCREENPIPE_LOCAL_API_KEY` env var is already set in your environment. Without it protected endpoints return 403. Only `/health` skips authentication.
+The `$SCREENPIPE_LOCAL_API_KEY` env var is already set in your environment. Unauthenticated `/health` returns only a minimal readiness body (`{"status":"ok","status_code":200,"message":"API ready"}`); detailed health needs the token. Without the token, protected endpoints return 403.
 
 ## Context Window Protection
 
@@ -87,7 +87,7 @@ Frames are pruned by retention, so for a durable link tag a memory (memories als
   "data": [
     {"type": "OCR", "content": {"frame_id": 12345, "text": "...", "timestamp": "...", "app_name": "Chrome", "window_name": "..."}},
     {"type": "Audio", "content": {"chunk_id": 678, "transcription": "...", "timestamp": "...", "speaker": {"name": "John"}}},
-    {"type": "Input", "content": {"id": 999, "text": "Clicked 'Submit'", "timestamp": "...", "app_name": "Safari"}}
+    {"type": "Input", "content": {"id": 999, "timestamp": "...", "event_type": "click", "app_name": "...", "window_title": "...", "text_content": null, "element_role": "Button", "element_name": "Submit"}}
   ],
   "pagination": {"limit": 10, "offset": 0, "total": 42}
 }
@@ -157,7 +157,7 @@ curl -X POST http://localhost:3030/export \
   -d '{"start": "5m ago", "end": "now"}'
 ```
 
-Fields: `start` + `end` (ISO 8601 or relative like `"2h ago"`, `"now"`; `end` defaults to now), OR `meeting_id` to export a whole meeting. Optional `output_path` writes the MP4 to a specific absolute path (e.g. `~/Downloads/clip.mp4`); otherwise it lands in the data dir's `exports/` folder.
+Fields: `start` + `end` (ISO 8601 or relative like `"2h ago"`, `"now"`; `end` defaults to now), OR `meeting_id` to export a whole meeting. Optional `output_path` must be an absolute path that resolves inside the recording data directory's `exports/` folder (or a configured backup directory); any other path, including relative, UNC, WebDAV and device-namespace forms, is refused with 400. Without it the MP4 is named automatically in `exports/`.
 
 Returns `{"output_path": "...", "frame_count": N, "audio_chunk_count": N, "duration_secs": N, "file_size_bytes": N}`. Show `output_path` as an inline code block for playback. Long ranges can take a few minutes.
 
@@ -165,13 +165,13 @@ Returns `{"output_path": "...", "frame_count": N, "audio_chunk_count": N, "durat
 
 Audio files from search results (`file_path`). Common operations:
 ```bash
-ffmpeg -y -i /path/to/audio.mp4 -q:a 2 ~/.screenpipe/exports/output.mp3          # convert
+ffmpeg -y -i /path/to/audio.mp4 -q:a 2 <data-dir>/exports/output.mp3             # convert
 ffmpeg -y -i input.mp4 -ss 00:01:00 -to 00:05:00 -q:a 2 clip.mp3                 # trim
 ffmpeg -y -i input.mp4 -filter:v "setpts=0.5*PTS" -an fast.mp4                    # speed 2x
 ffmpeg -y -i input.mp4 -t 10 -vf "fps=10,scale=640:-1" output.gif                 # GIF
 ```
 
-Always use `-y`, save to `~/.screenpipe/exports/`.
+Always use `-y`. Write outputs into the `exports/` folder of the recording data directory in use (`<data-dir>` above), not a hard-coded home path.
 
 ---
 
@@ -285,52 +285,7 @@ Common patterns: `GROUP BY date(timestamp)` (daily), `GROUP BY strftime('%H:00',
 
 ---
 
-## 8. Browser Control — `owned-default`
-
-You have an embedded browser you can drive directly, for the user it will displayed inside the chat. Three intent verbs;
-reach for `/eval` only when the first two aren't enough.
-
-```bash
-# 1. Navigate — opens the URL in the embedded browser sidebar.
-curl -X POST -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://en.wikipedia.org/wiki/Giraffe"}' \
-  http://localhost:3030/connections/browsers/owned-default/navigate
-# → {"ok": true, "url": "<final-url-after-redirects>"}
-
-# 2. Snapshot — read the page WITHOUT writing JS. Returns title, url, and
-#    a compact accessibility-style outline (headings, links, buttons,
-#    form fields). This is almost always what you want for "what's on
-#    the page?" / "is this still loading?" / "what links are visible?".
-curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" \
-  http://localhost:3030/connections/browsers/owned-default/snapshot
-# → {
-#     "title": "Giraffe - Wikipedia",
-#     "url": "https://en.wikipedia.org/wiki/Giraffe",
-#     "tree": "[h1] Giraffe\n  [a] Article → /wiki/Giraffe\n  [a] Talk → /wiki/Talk:Giraffe\n  ...",
-#     "truncated": false
-#   }
-
-# 3. Eval (escape hatch) — run arbitrary JS, get the return value back.
-#    Use this when navigate + snapshot can't express what you need
-#    (e.g. clicking a specific button, reading a table you can't see in
-#    the snapshot tree, scraping with custom selectors).
-curl -X POST -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"code": "return [...document.querySelectorAll(\".title > a\")].slice(0,5).map(a => a.innerText)"}' \
-  http://localhost:3030/connections/browsers/owned-default/eval
-# → {"success": true, "result": [...]}
-```
-
-Default rule: try snapshot first. Switch to eval only when you need a
-specific value the snapshot tree doesn't surface.
-
-Cookies persist across calls (own profile, isolated from the user's
-real browser). Password fields are stripped from snapshot output.
-
----
-
-## 9. Meetings — `GET /meetings`
+## 8. Meetings — `GET /meetings`
 
 ```bash
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" "http://localhost:3030/meetings?start_time=1d%20ago&end_time=now&limit=10&offset=0"
@@ -354,7 +309,7 @@ Also available via raw SQL: `SELECT * FROM meetings WHERE meeting_start > dateti
 
 ---
 
-## 10. Speakers — Management & Reassignment
+## 9. Speakers — Management & Reassignment
 
 ```bash
 # Search speakers by name
@@ -413,7 +368,7 @@ When the user says "that was actually Jordan, not Karishma":
 
 ---
 
-## 11. Memories — High-Signal Persistent Knowledge
+## 10. Memories — High-Signal Persistent Knowledge
 
 **Memories are the highest-signal data source in screenpipe.** They contain curated facts, user preferences, decisions, and project context — distilled from hours of screen/audio data. Always check memories when answering questions or building context.
 
@@ -458,7 +413,7 @@ curl -X DELETE -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://local
 
 Parameters for `GET /memories`: `q` (FTS search), `source`, `tags`, `min_importance`, `start_time`, `end_time`, `limit`, `offset`.
 
-Use `/memories` directly — `/search` does not currently surface `content_type=memory` results.
+Memories also appear in `/search?content_type=memory` (tag filtering applies there too).
 
 ### Creating Memories
 
@@ -466,10 +421,10 @@ When you learn something important about the user (preferences, decisions, proje
 
 ---
 
-## 12. Other Endpoints
+## 11. Other Endpoints
 
 ```bash
-curl http://localhost:3030/health              # Health check
+curl http://localhost:3030/health              # Minimal readiness without a token; detailed health needs the bearer header
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://localhost:3030/audio/list   # Audio devices
 curl -H "Authorization: Bearer $SCREENPIPE_LOCAL_API_KEY" http://localhost:3030/vision/list  # Monitors
 ```
