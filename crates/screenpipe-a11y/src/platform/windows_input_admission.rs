@@ -540,11 +540,6 @@ impl FocusClass {
         control_type_label(control_type_slot(self.control_type))
     }
 
-    /// Whether the event was compared with certainly buffered text.
-    pub(crate) fn compared(self) -> bool {
-        !matches!(self.element, ElementMatch::NoText | ElementMatch::Ambiguous)
-    }
-
     /// Owner decision 2026-10-25 (relaxation B): the three facts that let a
     /// focus event be weak. The sender is another process (neither the
     /// foreground process nor its WebView2 child), native keyboard focus is
@@ -2303,10 +2298,6 @@ mod tests {
                     };
                     assert!(class.index() < EVENT_CLASSES);
                     assert!(labels.insert(FocusClass::label(class.index())));
-                    assert_eq!(
-                        class.compared(),
-                        !matches!(element, E::NoText | E::Ambiguous)
-                    );
                 }
             }
         }
