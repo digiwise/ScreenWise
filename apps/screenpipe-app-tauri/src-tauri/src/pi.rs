@@ -996,6 +996,8 @@ pub async fn pi_start_inner(
     project_dir: String,
     provider_config: Option<PiProviderConfig>,
 ) -> Result<PiInfo, String> {
+    // Outside the deployment launcher Pi does not start.
+    crate::launch_profile::require_normal_start()?;
     let _startup_guard = crate::crash_recovery::StartupGuard::begin().map_err(str::to_string)?;
     let validation_value = std::env::var("SCREENWISE_PI_VALIDATION_NO_TOOLS")
         .map(Some)
@@ -1011,19 +1013,22 @@ pub async fn pi_start_inner(
                 _ => Err("Invalid ScreenWise Pi tool mode; no agent was started".to_string()),
             })?;
     let validation_only = pi_validation_mode(validation_value.as_deref())?;
-    let tool_free_validation =
+    let tool_free =
         validation_only || crate::pi_runtime::tools_disabled(production_tool_mode.as_deref())?;
-    let recording_mode = std::env::var("SCREENWISE_PI_RECORDING_TOOLS_ONLY")
-        .map(Some)
-        .or_else(|error| match error {
+    let tool_mode_variable = |name: &str| {
+        std::env::var(name).map(Some).or_else(|error| match error {
             std::env::VarError::NotPresent => Ok(None),
             _ => Err("Invalid ScreenWise Pi tool mode; no agent was started".to_string()),
-        })?;
-    let recording_tools_only = crate::pi_runtime::tools_disabled(recording_mode.as_deref())?;
-    if recording_tools_only && tool_free_validation {
-        return Err("Conflicting ScreenWise Pi tool modes; no agent was started.".into());
-    }
-    let restricted_tools = tool_free_validation || recording_tools_only;
+        })
+    };
+    // Recording-only is the default; built-in tools need SCREENWISE_PI_FULL_TOOLS=1.
+    let full_tools = tool_mode_variable("SCREENWISE_PI_FULL_TOOLS")?;
+    let recording_mode = tool_mode_variable("SCREENWISE_PI_RECORDING_TOOLS_ONLY")?;
+    let tool_mode =
+        crate::pi_runtime::tool_mode(tool_free, full_tools.as_deref(), recording_mode.as_deref())?;
+    let tool_free_validation = tool_mode == crate::pi_runtime::PiToolMode::NoTools;
+    let recording_tools_only = tool_mode == crate::pi_runtime::PiToolMode::RecordingOnly;
+    let restricted_tools = tool_mode != crate::pi_runtime::PiToolMode::Full;
     let project_dir = project_dir.trim().to_string();
     if project_dir.is_empty() {
         return Err("Project directory is required".to_string());

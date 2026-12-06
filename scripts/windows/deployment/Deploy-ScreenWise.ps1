@@ -289,6 +289,10 @@ $manifest = [ordered]@{
     source_changed_since_gui_build=$sourceState.changed_since_build
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+# Per-user launcher record: a GUI started any other way (taskbar, Start menu,
+# Explorer, a cold screenpipe:// link) then stays in its non-recording safe state
+# and offers a relaunch through this launcher.
+Write-DeploymentLaunchMarker -StartScript $launchScript -ManifestPath $manifestPath
 if ($RegisterStartup) {
     # Startup uses the same fail-closed launcher, never a direct executable command.
     # Get-ItemPropertyValue throws for a missing value even when told to continue.

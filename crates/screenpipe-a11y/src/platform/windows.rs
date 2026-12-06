@@ -1224,6 +1224,14 @@ fn discard_text_buffer(state: &mut HookState, cause: DiscardCause) {
         .key_tally
         .discarded(state.text_pid, epoch, keys, cause, source, focus);
     input_accounting::note_lost(&tag, LostCause::BufferDiscarded);
+    // Entered text must not add the discarded characters to an edit either.
+    // This also drops the key that caused the discard (its edit is already
+    // counted), which only loses a key, never adds one.
+    if keys > 0 || !state.text_buf.is_empty() {
+        if let Some(signals) = &state.entered_text {
+            signals.note_discard();
+        }
+    }
     state.text_buf.clear();
     clear_text_identity(state);
 }
@@ -1880,42 +1888,33 @@ fn invalidate_keyboard_focus(state: &mut HookState) {
 }
 
 /// Keystroke drop alerts (temporary diagnostic, off unless switched on): one
-/// recordable key refused at the gate. Never waits; the key label is made with
-/// the same translation as admitted keys (no dead-key or IME state is read).
+/// recordable key refused at the gate, counted without the key. Never waits.
 fn alert_refused_key(
     state: &HookState,
     pid: u32,
     denial: KeyboardPrivacyDenial,
-    vk: u16,
-    mods: u8,
     focus: Option<NativeKeyboardFocus>,
 ) {
-    let keys_shown = crate::drop_alerts::switches().keys_shown;
-    if let Some(loss) = refused_key_loss(state, pid, denial, vk, mods, focus, keys_shown) {
+    if let Some(loss) = refused_key_loss(state, pid, denial, focus) {
         crate::drop_alerts::hand_off(loss);
     }
 }
 
 /// The drop-alert loss for one refused key; `None` for an intended block
-/// (password field, excluded application).
+/// (password field, excluded application). It never carries the key: a
+/// refusal means no verdict covered the field, so it may be a password field
+/// the probe could not label (unknown IsPassword, a probe skipped after a
+/// switch, a remote session's pane).
 fn refused_key_loss(
     state: &HookState,
     pid: u32,
     denial: KeyboardPrivacyDenial,
-    vk: u16,
-    mods: u8,
     focus: Option<NativeKeyboardFocus>,
-    keys_shown: usize,
 ) -> Option<crate::drop_alerts::Loss> {
     if denial.intended() {
         return None;
     }
     let context = state.keyboard_privacy.unavailable_context(focus);
-    let labels = if keys_shown > 0 {
-        vec![drop_alert_key_label(vk, mods)]
-    } else {
-        Vec::new()
-    };
     Some(crate::drop_alerts::Loss {
         at: Instant::now(),
         pid,
@@ -1928,30 +1927,8 @@ fn refused_key_loss(
             breaker_open: context.breaker_open(),
             ..Default::default()
         },
-        labels,
+        labels: Vec::new(),
     })
-}
-
-/// A refused key as shown in a drop alert: special keys by name, shortcuts
-/// as one label, otherwise the admitted-key translation.
-fn drop_alert_key_label(vk: u16, mods: u8) -> crate::drop_alerts::KeyLabel {
-    use crate::drop_alerts::KeyLabel;
-    if mods & 0x0E != 0 {
-        return KeyLabel::Named("Shortcut");
-    }
-    match vk {
-        0x1B => KeyLabel::Named("Escape"),
-        0x2E => KeyLabel::Named("Delete"),
-        0x25 => KeyLabel::Named("Left"),
-        0x26 => KeyLabel::Named("Up"),
-        0x27 => KeyLabel::Named("Right"),
-        0x28 => KeyLabel::Named("Down"),
-        0x24 => KeyLabel::Named("Home"),
-        0x23 => KeyLabel::Named("End"),
-        0x21 => KeyLabel::Named("Page Up"),
-        0x22 => KeyLabel::Named("Page Down"),
-        _ => vk_to_char(vk, mods).map_or(KeyLabel::Named("Key"), KeyLabel::from_char),
-    }
 }
 
 /// Keystroke drop alerts: a recheck discard of buffered text, with where
@@ -2167,7 +2144,7 @@ fn process_key_down(s: &mut HookState, vk_code: u16, mods: u8, keystroke: bool) 
             Err(reason) => {
                 s.key_tally.denied(key_pid, epoch, reason);
                 if crate::drop_alerts::enabled() {
-                    alert_refused_key(s, key_pid, reason, vk_code, mods, focus);
+                    alert_refused_key(s, key_pid, reason, focus);
                 }
                 if reason == KeyboardPrivacyDenial::DecisionUnavailable {
                     // Diagnostics only: lock-free reads of the worker's state.
@@ -5167,7 +5144,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_alerts_skip_intended_blocks_name_special_keys_and_recheck_exclusions() {
+    fn drop_alerts_skip_intended_blocks_never_show_refused_keys_and_recheck_exclusions() {
         let (tx, _rx) = crossbeam_channel::bounded(64);
         let (state, _content_rx) = make_test_state(tx, "");
         let focus = NativeKeyboardFocus::for_test(10, 11, 12);
@@ -5175,52 +5152,35 @@ mod tests {
             KeyboardPrivacyDenial::PasswordField,
             KeyboardPrivacyDenial::Excluded,
         ] {
-            assert!(refused_key_loss(&state, 12, intended, 0x41, 0, Some(focus), 1).is_none());
+            assert!(refused_key_loss(&state, 12, intended, Some(focus)).is_none());
+        }
+        // A refusal is counted but never carries its key: the field may be a
+        // password field the probe could not label.
+        for denial in [
+            KeyboardPrivacyDenial::DecisionUnavailable,
+            KeyboardPrivacyDenial::GenerationChanged,
+        ] {
+            let loss = refused_key_loss(&state, 12, denial, Some(focus)).unwrap();
+            assert_eq!(loss.keys, 1);
+            assert!(loss.labels.is_empty());
         }
         let loss = refused_key_loss(
             &state,
             12,
             KeyboardPrivacyDenial::DecisionUnavailable,
-            0x0D,
-            0,
             Some(focus),
-            1,
         )
         .unwrap();
         assert_eq!(loss.cause, "decision_unavailable");
-        assert_eq!(
-            loss.labels,
-            vec![crate::drop_alerts::KeyLabel::Named("Enter")]
-        );
         assert_eq!(loss.foreground, Some(10));
         assert_eq!(loss.context.since_switch, Some("unsampled"));
-        // No keys asked for: no labels made at all.
-        let quiet = refused_key_loss(
-            &state,
-            12,
-            KeyboardPrivacyDenial::GenerationChanged,
-            0x41,
-            0,
-            None,
-            0,
-        )
-        .unwrap();
-        assert!(quiet.labels.is_empty());
-        use crate::drop_alerts::KeyLabel::{Char, Named};
-        assert_eq!(drop_alert_key_label(0x08, 0), Named("Backspace"));
-        assert_eq!(drop_alert_key_label(0x09, 0), Named("Tab"));
-        assert_eq!(drop_alert_key_label(0x20, 0), Named("Space"));
-        assert_eq!(drop_alert_key_label(0x1B, 0), Named("Escape"));
-        assert_eq!(drop_alert_key_label(0x25, 0), Named("Left"));
-        assert_eq!(drop_alert_key_label(0x43, 0x02), Named("Shortcut"));
-        assert_eq!(drop_alert_key_label(0x31, 0x01), Char('!'));
         // The exclusion recheck: an unidentified application, or one the
         // configuration ignores, never gets an alert.
         let config = crate::config::UiCaptureConfig::default();
         let loss_for = |pid| crate::drop_alerts::Loss {
             foreground: None,
             pid,
-            ..quiet.clone()
+            ..loss.clone()
         };
         assert!(drop_alert_excluded(&config, &loss_for(0)));
         let own = std::process::id();

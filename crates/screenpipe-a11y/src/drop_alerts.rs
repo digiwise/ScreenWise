@@ -34,11 +34,16 @@ use std::time::{Duration, Instant};
 pub const SWITCH_ENABLE: &str = "--keystroke-drop-alerts";
 /// Minimum keys in one lost burst (default 3 once alerts are on).
 pub const SWITCH_THRESHOLD: &str = "--keystroke-drop-alert-threshold";
-/// How many lost keys to show (default 0: none).
+/// How many lost keys to show. Still accepted, but no key is shown (see
+/// [`MAX_KEYS_SHOWN`]).
 pub const SWITCH_KEYS: &str = "--keystroke-drop-alert-keys";
 
 const DEFAULT_THRESHOLD: u32 = 3;
-const MAX_KEYS_SHOWN: usize = 32;
+/// No lost key is ever shown (2026-12-06, owner rule "never for password
+/// fields"): a refused key had no verdict for its field, and a recheck
+/// discard means the verdict its keys were admitted under could not be
+/// confirmed, so either may be a password field the probe had not labelled.
+const MAX_KEYS_SHOWN: usize = 0;
 /// Gate refusals for one process this close together form one burst.
 const BURST_GAP: Duration = Duration::from_secs(10);
 /// At most one notification per this interval.
@@ -594,7 +599,7 @@ mod tests {
             Switches {
                 enabled: true,
                 threshold: 5,
-                keys_shown: 1
+                keys_shown: 0
             }
         );
         let s = parse_args(&[

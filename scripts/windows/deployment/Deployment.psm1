@@ -522,7 +522,50 @@ function Invoke-DeploymentStartup {
     }
 }
 
-Export-ModuleMember -Function Assert-DeploymentPath, ConvertTo-DeploymentProcessList, Set-DeploymentKeyboardRelaxations, Set-DeploymentEnteredTextCapture, Assert-DeploymentBackupDirectory, Get-DeploymentRemoteAddresses, Get-DeploymentRules,
+# Launcher record: tells a GUI started outside Start-ScreenWise.ps1 that this
+# machine has a deployment, so it enters its non-recording safe state and can
+# relaunch through the launcher. Keep the location, schema and fields in step
+# with apps/screenpipe-app-tauri/src-tauri/src/launch_profile.rs.
+$script:DeploymentLaunchMarkerSchema = 'screenwise.launch-marker.v1'
+$script:DeploymentLaunchProfileVariable = 'SCREENWISE_LAUNCH_PROFILE'
+
+function Get-DeploymentLaunchMarkerPath {
+    param([string]$LocalAppData = [Environment]::GetFolderPath('LocalApplicationData'))
+    if (!$LocalAppData -or ![IO.Path]::IsPathRooted($LocalAppData)) {
+        throw 'The per-user local application data folder could not be resolved; no launcher record was written.'
+    }
+    Join-Path (Join-Path $LocalAppData 'ScreenWise') 'launch-marker.json'
+}
+
+# Writes only what a relaunch needs: the start script and manifest paths.
+function Write-DeploymentLaunchMarker {
+    param([Parameter(Mandatory)][string]$StartScript, [Parameter(Mandatory)][string]$ManifestPath,
+        [string]$MarkerPath = (Get-DeploymentLaunchMarkerPath))
+    $StartScript = [IO.Path]::GetFullPath($StartScript)
+    $ManifestPath = [IO.Path]::GetFullPath($ManifestPath)
+    if ((Split-Path -Leaf $StartScript) -ne 'Start-ScreenWise.ps1') { throw 'The launcher record must name Start-ScreenWise.ps1.' }
+    if ([IO.Path]::GetExtension($ManifestPath) -ne '.json') { throw 'The launcher record must name a JSON deployment manifest.' }
+    $directory = Split-Path -Parent $MarkerPath
+    if (Test-Path -LiteralPath $directory) {
+        if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'The launcher record folder is a filesystem link; no launcher record was written.'
+        }
+    } else { $null = New-Item -ItemType Directory -Path $directory }
+    $json = [ordered]@{ schema = $script:DeploymentLaunchMarkerSchema; start_script = $StartScript
+        manifest_path = $ManifestPath } | ConvertTo-Json -Compress
+    # Write beside the record, then replace it, so a reader never sees a partial file.
+    $temporary = "$MarkerPath.tmp"
+    [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temporary -Destination $MarkerPath -Force
+}
+
+# The GUI child records that it was started by this launcher.
+function Set-DeploymentLaunchProfile {
+    param([Parameter(Mandatory)][Diagnostics.ProcessStartInfo]$StartInfo)
+    $StartInfo.EnvironmentVariables[$script:DeploymentLaunchProfileVariable] = 'deployment'
+}
+
+Export-ModuleMember -Function Get-DeploymentLaunchMarkerPath, Write-DeploymentLaunchMarker, Set-DeploymentLaunchProfile, Assert-DeploymentPath, ConvertTo-DeploymentProcessList, Set-DeploymentKeyboardRelaxations, Set-DeploymentEnteredTextCapture, Assert-DeploymentBackupDirectory, Get-DeploymentRemoteAddresses, Get-DeploymentRules,
     Get-DeploymentRuleIfPresent, Assert-DeploymentRule, Assert-DeploymentFiles, Assert-DeploymentPiRuntime,
     Read-DeploymentManifest, Publish-DeploymentFiles, Invoke-DeploymentStartup, Set-DeploymentUiaComparisonMode, New-DeploymentStaging,
     Test-DeploymentQuitCapability, Get-DeploymentSourceState, Get-DeploymentProcesses, Stop-DeploymentInstance, Assert-DeploymentDataConfiguration

@@ -61,6 +61,41 @@ pub fn tools_disabled(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Which tools a Pi agent gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiToolMode {
+    /// Synthetic validation: no tools at all.
+    NoTools,
+    /// The compiled default: only the owned read-only recording extension.
+    RecordingOnly,
+    /// Pi's built-in tools; only with `SCREENWISE_PI_FULL_TOOLS=1`.
+    Full,
+}
+
+/// The single Pi tool-mode decision. `tool_free` is the validation/no-tools
+/// request; `full_tools` is `SCREENWISE_PI_FULL_TOOLS`; `recording_only` is
+/// the older `SCREENWISE_PI_RECORDING_TOOLS_ONLY`, still accepted but no
+/// longer needed (it can only restrict). Each flag is strictly `0` or `1`;
+/// conflicting requests start no agent.
+pub fn tool_mode(
+    tool_free: bool,
+    full_tools: Option<&str>,
+    recording_only: Option<&str>,
+) -> Result<PiToolMode, String> {
+    let full = tools_disabled(full_tools)?;
+    let recording_only = tools_disabled(recording_only)?;
+    if (full && (tool_free || recording_only)) || (tool_free && recording_only) {
+        return Err("Conflicting ScreenWise Pi tool modes; no agent was started.".into());
+    }
+    Ok(if tool_free {
+        PiToolMode::NoTools
+    } else if full {
+        PiToolMode::Full
+    } else {
+        PiToolMode::RecordingOnly
+    })
+}
+
 pub fn recording_extension() -> Result<PathBuf, String> {
     let executable = std::env::current_exe()
         .map_err(|_| "Cannot locate the owned Pi recording extension.".to_string())?;
@@ -188,6 +223,43 @@ mod tests {
         assert_eq!(tools_disabled(Some("1")), Ok(true));
         assert!(tools_disabled(Some("")).is_err());
         assert!(tools_disabled(Some("yes")).is_err());
+    }
+
+    #[test]
+    fn recording_only_is_the_default_tool_mode() {
+        assert_eq!(tool_mode(false, None, None), Ok(PiToolMode::RecordingOnly));
+        assert_eq!(
+            tool_mode(false, Some("0"), None),
+            Ok(PiToolMode::RecordingOnly)
+        );
+        // The older variable stays accepted and can only restrict.
+        assert_eq!(
+            tool_mode(false, None, Some("1")),
+            Ok(PiToolMode::RecordingOnly)
+        );
+        assert_eq!(
+            tool_mode(false, None, Some("0")),
+            Ok(PiToolMode::RecordingOnly)
+        );
+        assert_eq!(tool_mode(true, None, None), Ok(PiToolMode::NoTools));
+        assert_eq!(
+            tool_mode(true, Some("0"), Some("0")),
+            Ok(PiToolMode::NoTools)
+        );
+    }
+
+    #[test]
+    fn full_tools_need_the_explicit_opt_in() {
+        assert_eq!(tool_mode(false, Some("1"), None), Ok(PiToolMode::Full));
+        assert_eq!(tool_mode(false, Some("1"), Some("0")), Ok(PiToolMode::Full));
+        for value in ["", "true", "yes", "2", " 1"] {
+            assert!(tool_mode(false, Some(value), None).is_err(), "{value:?}");
+            assert!(tool_mode(false, None, Some(value)).is_err(), "{value:?}");
+        }
+        // Conflicting requests start no agent.
+        assert!(tool_mode(false, Some("1"), Some("1")).is_err());
+        assert!(tool_mode(true, Some("1"), None).is_err());
+        assert!(tool_mode(true, None, Some("1")).is_err());
     }
 
     #[test]

@@ -140,7 +140,13 @@ $psi.EnvironmentVariables['PATH'] = "$($m.binary_directory);$($psi.EnvironmentVa
 $psi.EnvironmentVariables.Remove('SCREENWISE_PI_VALIDATION_NO_TOOLS')
 $psi.EnvironmentVariables.Remove('SCREENWISE_PI_NO_TOOLS')
 $psi.EnvironmentVariables['SCREENWISE_PI_RUNTIME_DIR'] = $m.pi_runtime_directory
+# Recording-only Pi tools are the GUI's compiled default; never inherit an opt-in
+# to full built-in tools. The older restriction flag is no longer needed by
+# current builds but still restricts a GUI built before that default.
+$psi.EnvironmentVariables.Remove('SCREENWISE_PI_FULL_TOOLS')
 $psi.EnvironmentVariables['SCREENWISE_PI_RECORDING_TOOLS_ONLY'] = '1'
+# Marks a launcher start; without it a deployed machine's GUI stays in its safe state.
+Set-DeploymentLaunchProfile -StartInfo $psi
 # Startup switches for this run only; nothing is persisted.
 if ($DropAlerts) {
     $psi.Arguments = "--keystroke-drop-alerts --keystroke-drop-alert-threshold=$DropAlertThreshold --keystroke-drop-alert-keys=$DropAlertKeys"

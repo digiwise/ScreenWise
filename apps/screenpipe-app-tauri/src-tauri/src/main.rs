@@ -38,6 +38,7 @@ mod embedded_server;
 mod hardware;
 #[allow(deprecated)]
 mod icons;
+mod launch_profile;
 mod livetext;
 #[cfg(target_os = "macos")]
 mod livetext_ffi;
@@ -371,6 +372,11 @@ macro_rules! define_specta_builder {
     }};
 }
 
+// xcap probes stale monitor / window IDs every refresh and logs ERROR for IDs
+// that don't exist (e.g. after a display unplug). Benign noise that swamps
+// real errors in user feedback logs.
+const APP_LOG_FILTER: &str = "info,hyper=error,tower_http=error,whisper_rs=warn,audiopipe=warn,ort=warn,xcap::platform::impl_window=off,xcap::platform::impl_monitor=off,xcap::platform::utils=off";
+
 const OUTBOUND_TCP_PROBE_ARG: &str = "--screenwise-outbound-tcp-probe";
 const OUTBOUND_TCP_PROBE_ADDRESS: &str = "1.1.1.1:443";
 
@@ -427,10 +433,17 @@ async fn run_application() {
         std::process::exit(run_outbound_tcp_probe());
     }
 
+    // Decide the launch profile before any other startup work. The safe state
+    // (started outside the deployment launcher) captures nothing and writes
+    // nothing to a data folder; see launch_profile.rs.
+    let safe_state = launch_profile::current().is_safe_state();
+
     let _ = fix_path_env::fix();
 
     #[cfg(target_os = "windows")]
-    windows_webview_env::install_user_data_dir();
+    if !safe_state {
+        windows_webview_env::install_user_data_dir();
+    }
 
     // Refuse to launch while a `screenpipe db recover|cleanup` operation is in
     // progress. The CLI writes ~/.screenpipe/.db_recovery.lock before doing
@@ -444,7 +457,7 @@ async fn run_application() {
     //   3. `rm ~/.screenpipe/.db_recovery.lock` — manual
     //
     // See `crates/screenpipe-engine/src/cli/db.rs`.
-    if std::env::var("SCREENPIPE_IGNORE_DB_LOCK").ok().as_deref() != Some("1") {
+    if !safe_state && std::env::var("SCREENPIPE_IGNORE_DB_LOCK").ok().as_deref() != Some("1") {
         let lock_path =
             screenpipe_core::paths::default_screenpipe_data_dir().join(".db_recovery.lock");
         if let Ok(metadata) = std::fs::metadata(&lock_path) {
@@ -476,7 +489,9 @@ async fn run_application() {
     // "unable to verify the first certificate" on corporate networks where
     // antivirus (ESET, Zscaler, etc.) injects a private root CA. No-op on
     // macOS/Linux. Must run before user-provisioned bun/node subprocesses.
-    windows_ca_bundle::install();
+    if !safe_state {
+        windows_ca_bundle::install();
+    }
 
     // Handle --check-arc-automation / --trigger-arc-automation flags early,
     // before any Tauri initialization. Used by the permission system to run
@@ -510,7 +525,8 @@ async fn run_application() {
     // Rotate the crash log on startup (don't truncate). Relaunch after a crash
     // is the common case — truncating loses the message we most need to diagnose.
     // Previous panic moves to last-panic.log.prev; new file starts empty.
-    {
+    // The safe state leaves the default data folder untouched.
+    if !safe_state {
         let log_dir = screenpipe_core::paths::default_screenpipe_data_dir();
         let cur = log_dir.join("last-panic.log");
         let prev = log_dir.join("last-panic.log.prev");
@@ -572,11 +588,17 @@ async fn run_application() {
         let crash_path = log_dir.join("last-panic.log");
         // Append instead of truncate — when panic_cannot_unwind fires after
         // the original panic, both messages are preserved in the file.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&crash_path)
-        {
+        // The safe state writes nothing to the default data folder.
+        let crash_file = if safe_state {
+            None
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&crash_path)
+                .ok()
+        };
+        if let Some(mut f) = crash_file {
             use std::io::Write;
             let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
             let _ = writeln!(f, "[{}] {}", timestamp, crash_msg);
@@ -737,6 +759,12 @@ async fn run_application() {
             }
             return;
         }
+        // The safe state opens no window and handles no deep link; its notice
+        // stays up until answered.
+        if launch_profile::current().is_safe_state() {
+            info!("Ignored a second start while in the safe state.");
+            return;
+        }
         // Defer off event stack: plugin may invoke this from run loop (nounwind).
         let app_for_closure = app.clone();
         let args_clone = args.clone();
@@ -769,7 +797,23 @@ async fn run_application() {
         .manage(suggestions_state)
         .invoke_handler(tauri_helper::tauri_collect_commands!())
         .setup(move |app| {
-            //deep link register_all
+            // Safe state: console logging only, then the fixed notice. Nothing
+            // below runs: no data folder, settings store, log file, API
+            // server, capture, tray menu, shortcuts, Pi or autostart entry.
+            if launch_profile::current().is_safe_state() {
+                tracing_subscriber::registry()
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_writer(std::io::stdout)
+                            .with_filter(EnvFilter::new(APP_LOG_FILTER)),
+                    )
+                    .init();
+                crate::launch_profile::enter_safe_state(app.handle());
+                return Ok(());
+            }
+
+            // Deep link handler registration (after the safe state, so a start
+            // outside the launcher never repoints `screenpipe://`).
             #[cfg(any(windows, target_os = "linux"))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
@@ -866,20 +910,15 @@ async fn run_application() {
                 .build(log_dir)?;
 
             // Create a custom layer for file logging
-            // xcap probes stale monitor / window IDs every refresh and logs
-            // ERROR for IDs that don't exist (e.g. after a display unplug).
-            // Benign noise that swamps real errors in user feedback logs.
-            const LOG_FILTER: &str = "info,hyper=error,tower_http=error,whisper_rs=warn,audiopipe=warn,ort=warn,xcap::platform::impl_window=off,xcap::platform::impl_monitor=off,xcap::platform::utils=off";
-
             let file_layer = tracing_subscriber::fmt::layer()
                 .with_writer(file_appender)
                 .with_ansi(false)
-                .with_filter(EnvFilter::new(LOG_FILTER));
+                .with_filter(EnvFilter::new(APP_LOG_FILTER));
 
             // Create a custom layer for console logging
             let console_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stdout)
-                .with_filter(EnvFilter::new(LOG_FILTER));
+                .with_filter(EnvFilter::new(APP_LOG_FILTER));
 
             // Initialize local file and console logging.
             let registry = tracing_subscriber::registry()
@@ -890,6 +929,10 @@ async fn run_application() {
             let registry = registry.with(OsLogger::new("pe.screenpi", "app"));
 
             registry.init();
+            info!(
+                launch_profile = launch_profile::current().reason_code(),
+                "ScreenWise launch profile decided."
+            );
 
             #[cfg(target_os = "windows")]
             windows_webview_env::log_diagnostics();
@@ -1523,7 +1566,11 @@ async fn run_application() {
                         error!("ScreenWise shutdown cleanup failed; the next startup will report interrupted recovery.");
                     }
                     let mut marked_clean = false;
-                    if let Some(state) = app_handle.try_state::<SessionRecoveryState>() {
+                    if launch_profile::current().is_safe_state() {
+                        // No recording session was started, so there is no
+                        // session marker to finish.
+                        marked_clean = true;
+                    } else if let Some(state) = app_handle.try_state::<SessionRecoveryState>() {
                         match state.0.lock() {
                             Ok(mut entries) => {
                                 marked_clean = !entries.is_empty();

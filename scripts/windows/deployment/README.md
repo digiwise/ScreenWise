@@ -23,8 +23,12 @@ run `Start-ScreenWise.ps1 -PreflightOnly` and `Start-ScreenWise.ps1` from ordina
 PowerShell after confirming the rule output.
 
 Leave Ollama running on loopback with `ministral-3` already installed. Pi is
-included with read-only recording retrieval; no shell/file-writing tools are
-enabled. Data and chats persist in `.local/production-data`. Quit using the tray.
+included with read-only recording retrieval; its built-in shell/file tools are
+off unless `SCREENWISE_PI_FULL_TOOLS=1` is set, and the launcher never passes that
+variable. Start the app only through `Start-ScreenWise.ps1` (deployment and
+`-RegisterStartup` use it); any other start shows a notice and does not record
+([details](#starting-outside-the-launcher)).
+Data and chats persist in `.local/production-data`. Quit using the tray.
 Later GUI updates can use `Deploy-ScreenWise.ps1 -Build`, which builds the desktop
 application and reuses the existing CLI artifact. Use `-BuildScope DesktopAndCli`
 when the standalone CLI recorder also needs updating. Startup at login is opt-in
@@ -91,6 +95,10 @@ meetings/transcripts, frame context/metadata and safe notices. Requests require
 explicit time bounds; raw media, arbitrary URLs, API mutations and built-in
 bash/read/write/edit tools are unavailable. Captured content remains untrusted
 evidence. [Tool scope and limits](pi/README.md) apply; retrieval may be partial.
+Recording-only is the GUI's compiled default for every start; Pi's built-in tools
+need `SCREENWISE_PI_FULL_TOOLS=1`, which the launcher removes from the GUI's
+environment. The older `SCREENWISE_PI_RECORDING_TOOLS_ONLY=1` is still accepted
+and still passed by the launcher, for GUIs built before this default.
 
 Deployment starts the installed version automatically through `Start-ScreenWise.ps1`
 after all existing firewall and startup checks pass. `-PrepareOnly` stages files
@@ -98,6 +106,43 @@ without checking startup prerequisites or starting capture. No deployment mode
 creates or changes firewall rules. If startup fails, the newly prepared installation
 remains available; the command reports the prerequisite failure. Resolve it and
 run `Start-ScreenWise.ps1` rather than rebuilding or redeploying.
+
+### Starting outside the launcher
+
+The data folder, port, WebView2 runtime and Pi settings reach the GUI only
+through `Start-ScreenWise.ps1`. Every deployment (including `-PrepareOnly`)
+writes a small per-user launcher record,
+`%LOCALAPPDATA%\ScreenWise\launch-marker.json`, holding only the start script and
+manifest paths. The launcher sets `SCREENWISE_LAUNCH_PROFILE=deployment` for the
+GUI it starts. When the GUI starts:
+
+- with that variable: it starts normally;
+- with the launcher record but without the variable (taskbar, Start menu,
+  Explorer, or a `screenpipe://` link while the app is closed), or with an
+  unreadable or malformed record, or with any other value of the variable: it
+  enters a safe state. It starts no screen, audio, input or accessibility
+  capture, no local API server and no Pi, creates no data folder, settings store
+  or log file, and removes the app's own autostart entry (for this build,
+  `screenpipe - Development`) if present; the launcher's
+  `ScreenWiseLocalDeployment` entry is not touched. It shows "ScreenWise was started outside its launcher, so it is not
+  recording" with **Relaunch with launcher** and **Quit**. Relaunch starts a
+  hidden Windows PowerShell that waits for this process to exit and then runs the
+  recorded `Start-ScreenWise.ps1 -ManifestPath <manifest>`; a launcher failure is
+  shown in a message box. With an unreadable record only **Quit** is offered.
+  Either way the process then exits;
+- with neither: a plain developer machine; behaviour is unchanged.
+
+A start outside the launcher does not register `screenpipe://`; the registration
+from the last normal start stays, so a link opened while the app is closed lands
+in the safe state. The relaunch runs the recorded start script with Windows
+PowerShell (`System32\WindowsPowerShell\v1.0\powershell.exe`) and
+`-ExecutionPolicy RemoteSigned` for that process only; a failure shows a fixed
+message without paths. No script removes the launcher record; delete it
+by hand to return a machine to developer behaviour. The GUI trial harness
+(`Start-ScreenWiseGuiTrial.ps1`) does not set the variable, so on a machine with
+a launcher record its runs also land in the safe state. These paths have unit and
+script checks only; a taskbar start and a cold deep-link start have not yet been
+checked live.
 The first deployment creates a unique group for nine exact executable paths:
 six ScreenWise/runtime executables and the installed Ollama app, server and model
 runner. Existing Ollama rules remain; new deployment rules do not replace them.
@@ -197,7 +242,7 @@ replacement restores the complete previous runtime; manual rollback from a
 retained archive requires separately provisioning those third-party binaries.
 To reuse the
 installation at Windows login, explicitly pass `-RegisterStartup`; it registers
-the same fail-closed launcher under your HKCU Run key, using the console
+the same launcher (`ScreenWiseLocalDeployment`) under your HKCU Run key, using the console
 PowerShell executable that ran deployment. It refuses a restricted/AllSigned
 policy rather than changing policy or silently bypassing it. `-Launch` remains a compatibility alias for the default automatic startup; it cannot
 be combined with `-PrepareOnly`. Startup

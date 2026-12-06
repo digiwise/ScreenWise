@@ -630,8 +630,8 @@ visibly slowing applications is not yet measured live.
 Owner-approved, off by default and enabled only by startup switches of the
 desktop executable (the switches are not saved): `--keystroke-drop-alerts` turns them
 on, `--keystroke-drop-alert-threshold=<T>` sets the minimum lost burst (default
-3) and `--keystroke-drop-alert-keys=<N>` how many lost keys to show (default 0,
-at most 32). The deployment start script passes them through only when given
+3); `--keystroke-drop-alert-keys=<N>` is still accepted but shows no keys
+(see below). The deployment start script passes them through only when given
 `-DropAlerts` (with `-DropAlertThreshold`, `-DropAlertKeys`).
 
 A Windows notification appears when a burst of at least T recordable keystrokes
@@ -651,16 +651,20 @@ it waits suppresses it, and at most four wait (the oldest beyond that is
 dropped unshown); if Windows' last-input time is unavailable, it shows at
 once. It shows the local time the burst reached the threshold, the
 executable basename, the number of lost keys, the cause in plain words, the
-time since the last app switch (refusals), where focus moved (discards) and,
-when N > 0, the first N lost keys with special keys by name. Losses after
-admission carry no keys.
+time since the last app switch (refusals), where focus moved (discards), and
+no keys. Lost keys are never shown (2026-12-06; until then up to N keys could
+be): a key refused at the gate had no verdict for its field, and a recheck
+discard means the verdict its keys were admitted under could not be confirmed
+(for example a page moving focus into a password field before the focus event
+was classified), so either may be a password field the probe had not labelled
+(unknown IsPassword, a probe skipped right after an app switch, a remote
+session's pane). The owner's rule was never to show password-field keys, which
+no key label can guarantee.
 
-Privacy trade-off: with N > 0 the lost keys are shown in the notification text;
-Windows keeps it in its notification history, and screen capture or screen
-sharing may record it. They are held only in memory on their way to the
-notification and never written to the app log, the sensitive diagnostics or
-any file. The sensitive diagnostics get one content-free
-`keystroke_drop_alert` record per alert (outcome `shown`, `rate_limited`,
+Before 2026-12-06, keys shown in a notification stayed in Windows' notification
+history, where screen capture or screen sharing may also have recorded them.
+
+The sensitive diagnostics get one content-free `keystroke_drop_alert` record per alert (outcome `shown`, `rate_limited`,
 `notification_failed`, `notifier_unavailable`, `suppressed_paused`,
 `deferred_overflow` or `dropped_at_stop`, cause, kind, key count, basename,
 focus context, number of keys shown, `deferred_ms` waited); its timestamp

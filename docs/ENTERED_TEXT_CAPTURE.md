@@ -309,7 +309,11 @@ happen while the user is not typing or moving the caret.
   them (under the same keyboard privacy decision, never while paused), and
   only into an edit read in the same native focus. Characters wait in a
   bounded queue and in the tracker only until a read shows them or the edit
-  ends; a pause, a failed read or a stop discards them.
+  ends; a pause, a failed read or a stop discards them. When keystroke
+  capture discards buffered keys (a recheck, pause or exclusion), every
+  character noted up to then, including the key that caused the discard, is
+  dropped from entered text too (2026-12-06), so those edits get no keys
+  added where a read did not show them.
 - **Relaxed decisions read only for listed processes** (owner decision 1).
 - **Password fields** are never read. A provider can expose a value the screen
   masks (styled PIN fields), so the explicit `IsPassword` gate is the defence,

@@ -64,6 +64,8 @@ impl ServerCore {
             std::sync::Arc<screenpipe_connect::connections::browser::OwnedBrowser>,
         >,
     ) -> Result<Self, String> {
+        // Outside the deployment launcher nothing is served or written.
+        crate::launch_profile::require_normal_start()?;
         info!("Starting server core on port {}", config.port);
         crate::health::set_boot_phase("starting", Some("starting server"));
 

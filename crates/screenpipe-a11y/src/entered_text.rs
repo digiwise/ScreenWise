@@ -129,6 +129,8 @@ pub struct EditSignals {
     carets: AtomicU64,
     enters: AtomicU64,
     enter_edits: AtomicU64,
+    /// The edit count when keystroke capture last discarded buffered keys.
+    discard_edits: AtomicU64,
     typed: (
         crossbeam_channel::Sender<TypedChar>,
         crossbeam_channel::Receiver<TypedChar>,
@@ -142,6 +144,7 @@ impl Default for EditSignals {
             carets: AtomicU64::default(),
             enters: AtomicU64::default(),
             enter_edits: AtomicU64::default(),
+            discard_edits: AtomicU64::default(),
             typed: crossbeam_channel::bounded(MAX_TYPED_CHARS),
         }
     }
@@ -155,6 +158,9 @@ pub struct SignalCounts {
     pub enters: u64,
     /// The edit count when the latest Enter was pressed.
     pub enter_edits: u64,
+    /// The edit count when keystroke capture last discarded buffered keys
+    /// ([`EditSignals::note_discard`]).
+    pub discard_edits: u64,
 }
 
 impl EditSignals {
@@ -179,6 +185,7 @@ impl EditSignals {
             carets: self.carets.load(Ordering::Relaxed),
             enters,
             enter_edits: self.enter_edits.load(Ordering::Relaxed),
+            discard_edits: self.discard_edits.load(Ordering::Relaxed),
         }
     }
 
@@ -187,6 +194,14 @@ impl EditSignals {
     pub fn note_char(&self, ch: char, focus: u64) {
         let edit = self.edits.load(Ordering::Relaxed);
         let _ = self.typed.0.try_send(TypedChar { edit, ch, focus });
+    }
+
+    /// Keystroke capture discarded buffered keys (a recheck, pause or
+    /// exclusion): characters noted up to now are never added to an edit, as
+    /// they may have gone to a field keystroke capture no longer admits.
+    pub fn note_discard(&self) {
+        self.discard_edits
+            .store(self.edits.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// The characters noted since the last call.
@@ -912,6 +927,9 @@ pub struct EditTracker {
     learnt: Option<(u64, Prompt)>,
     /// Characters typed since the latest read started (bounded).
     typed: Vec<TypedChar>,
+    /// The latest [`SignalCounts::discard_edits`] seen: typed characters up to
+    /// it are never added.
+    discard_edits: u64,
     /// How edits ended that were dropped for having no "after" (they ended
     /// before any read, and their keys could not be added to the "before"),
     /// since the last [`Self::take_lost`].
@@ -928,6 +946,7 @@ impl EditTracker {
         now: Instant,
     ) -> (Vec<FinishedEdit>, Option<ReadKind>) {
         let mut finished = Vec::new();
+        self.note_discard_edits(counts);
         let seen = *self.seen.get_or_insert(counts);
         self.seen = Some(counts);
         // Signals seen in the same poll are taken as caret first, then
@@ -1009,8 +1028,16 @@ impl EditTracker {
 
     /// Take in the characters typed since the last call
     /// ([`EditSignals::take_typed`]).
+    fn note_discard_edits(&mut self, counts: SignalCounts) {
+        self.discard_edits = self.discard_edits.max(counts.discard_edits);
+        let mark = self.discard_edits;
+        self.typed.retain(|typed| typed.edit > mark);
+    }
+
     pub fn note_typed(&mut self, typed: Vec<TypedChar>) {
-        self.typed.extend(typed);
+        let mark = self.discard_edits;
+        self.typed
+            .extend(typed.into_iter().filter(|typed| typed.edit > mark));
         let excess = self.typed.len().saturating_sub(MAX_TYPED_CHARS);
         self.typed.drain(..excess);
     }
@@ -1045,6 +1072,7 @@ impl EditTracker {
         counts: SignalCounts,
         now: Instant,
     ) -> Vec<FinishedEdit> {
+        self.note_discard_edits(counts);
         let edits = self.seen.unwrap_or_default().edits;
         let mut text = match outcome {
             ReadOutcome::NotNow => {
@@ -1869,6 +1897,37 @@ mod tests {
             (edit.detail.keys_after_read, edit.detail.keys_added),
             (2, 2)
         );
+    }
+
+    #[test]
+    fn keys_discarded_by_keystroke_capture_are_never_added() {
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "\u{2038}"));
+        sim.type_chars("hel");
+        sim.answer(ReadKind::Pause, read(FIELD, "hel\u{2038}"));
+        sim.type_chars("lo");
+        // Keystroke capture's recheck discards the buffered "lo".
+        sim.counts.discard_edits = sim.counts.edits;
+        sim.signal(Signal::Enter);
+        sim.answer(ReadKind::Enter, read(FIELD, ""));
+        let edit = &sim.finished[0];
+        assert_eq!(edit.after, "hel");
+        assert_eq!(edit.detail.keys_added, 0);
+
+        // Keys typed after the discard are added again.
+        let mut sim = Sim::new();
+        sim.signal(Signal::Caret);
+        sim.answer(ReadKind::Settle, read(FIELD, "\u{2038}"));
+        sim.type_chars("hel");
+        sim.counts.discard_edits = sim.counts.edits;
+        sim.answer(ReadKind::Pause, read(FIELD, "hel\u{2038}"));
+        sim.type_chars("lo");
+        sim.signal(Signal::Enter);
+        sim.answer(ReadKind::Enter, read(FIELD, ""));
+        let edit = &sim.finished[0];
+        assert_eq!(edit.after, "hello");
+        assert_eq!(edit.detail.keys_added, 2);
     }
 
     #[test]

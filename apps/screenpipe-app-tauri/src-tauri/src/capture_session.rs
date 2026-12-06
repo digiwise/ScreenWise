@@ -60,6 +60,8 @@ impl CaptureSession {
         config: &RecordingConfig,
         close_orphaned_meetings_on_start: bool,
     ) -> Result<Self, String> {
+        // Outside the deployment launcher nothing is captured.
+        crate::launch_profile::require_normal_start()?;
         info!("Starting capture session");
 
         let (shutdown_tx, _) = broadcast::channel::<()>(1);

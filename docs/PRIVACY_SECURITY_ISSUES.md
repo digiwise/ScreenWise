@@ -157,6 +157,34 @@ interfaces first, including error and panic cleanup. Synthetic COM-apartment
 tests passed without contacting app providers. This does not attribute the
 recorded heap corruption or close SW-R20; see [cleanup scope](RESOURCE_MEASUREMENTS.md#uia-worker-cleanup).
 
+### Starting the deployed app outside its launcher
+
+**Scenario:** A deployed GUI gets its data folder, port, WebView2 runtime and Pi
+settings only from `Start-ScreenWise.ps1`. Started any other way (taskbar,
+Start menu, Explorer, or a `screenpipe://` link while the app is closed), it ran
+on default settings: recording into `%USERPROFILE%\.screenpipe` on port 3030,
+without the deployment's settings store and so possibly without its exclusions,
+and with Pi's built-in shell and file tools available. This happened twice in
+the week to 6 December 2026, and capture went into the default folder.
+
+Two changes were made on 6 December 2026, not yet checked live:
+
+- Pi's recording-only tool set is now the GUI's compiled default for every
+  start; built-in tools need `SCREENWISE_PI_FULL_TOOLS=1`.
+- Deployment writes a per-user launcher record and the launcher marks the GUI
+  it starts. A GUI that finds the record without that mark, or cannot read the
+  record, starts no capture, API server or Pi and creates no data folder; it
+  shows a fixed notice that offers a relaunch through the launcher, then exits.
+  Machines without a record behave as before.
+
+Limits: the notice relies on the launcher record being present; a machine
+deployed before this change needs one redeployment to get it. The GUI trial
+harness does not mark its starts, so on a deployed machine its runs land in the
+same safe state. Earlier default-folder captures are not moved or removed. See
+[starting outside the launcher](../scripts/windows/deployment/README.md#starting-outside-the-launcher).
+Sources: [launch profile](../apps/screenpipe-app-tauri/src-tauri/src/launch_profile.rs),
+[Pi tool mode](../apps/screenpipe-app-tauri/src-tauri/src/pi_runtime.rs).
+
 ## Open owner decisions with privacy impact
 
 - **Remaining separate exclusion lists.** Some components keep their own lists

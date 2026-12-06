@@ -74,6 +74,40 @@ try {
 } finally {
     for ($i = 0; $i -lt $relaxPairs.Count; $i++) { [Environment]::SetEnvironmentVariable($relaxPairs[$i][0], $savedRelax[$i], 'Process') }
 }
+# Launcher record and launch-profile variable (synthetic paths under the test root only).
+$markerLocal = Join-Path $root 'local-app-data'
+$markerPath = Get-DeploymentLaunchMarkerPath -LocalAppData $markerLocal
+Check ($markerPath -ceq (Join-Path $markerLocal 'ScreenWise\launch-marker.json')) 'launcher record has the fixed per-user location'
+Check ((Get-DeploymentLaunchMarkerPath) -like '*\ScreenWise\launch-marker.json') 'default launcher record location is under local application data'
+Reject { Get-DeploymentLaunchMarkerPath -LocalAppData 'relative' } 'unresolved local application data refused'
+$markerScript = Join-Path $root 'scripts\Start-ScreenWise.ps1'
+$markerManifest = Join-Path $root "deployment's\deployment.json"
+Write-DeploymentLaunchMarker -StartScript $markerScript -ManifestPath $markerManifest -MarkerPath $markerPath
+$markerBytes = [IO.File]::ReadAllBytes($markerPath)
+Check (!($markerBytes.Length -ge 3 -and $markerBytes[0] -eq 0xEF -and $markerBytes[1] -eq 0xBB -and $markerBytes[2] -eq 0xBF)) 'launcher record has no byte-order mark'
+$marker = Get-Content -Raw -LiteralPath $markerPath | ConvertFrom-Json
+Check ($marker.schema -ceq 'screenwise.launch-marker.v1') 'launcher record schema'
+Check ($marker.start_script -ceq $markerScript) 'launcher record names the start script'
+Check ($marker.manifest_path -ceq $markerManifest) 'launcher record names the manifest'
+Check (@($marker.PSObject.Properties.Name).Count -eq 3) 'launcher record holds only schema, start script and manifest'
+Check (!(Test-Path -LiteralPath "$markerPath.tmp")) 'launcher record replacement leaves no temporary file'
+$markerManifest2 = Join-Path $root 'deployment2\deployment.json'
+Write-DeploymentLaunchMarker -StartScript $markerScript -ManifestPath $markerManifest2 -MarkerPath $markerPath
+Check ((Get-Content -Raw -LiteralPath $markerPath | ConvertFrom-Json).manifest_path -ceq $markerManifest2) 'redeploy replaces the launcher record'
+Reject { Write-DeploymentLaunchMarker -StartScript (Join-Path $root 'other.ps1') -ManifestPath $markerManifest -MarkerPath $markerPath } 'launcher record refuses another script'
+Reject { Write-DeploymentLaunchMarker -StartScript $markerScript -ManifestPath (Join-Path $root 'deployment.txt') -MarkerPath $markerPath } 'launcher record refuses a non-JSON manifest'
+$profileBefore = [Environment]::GetEnvironmentVariable('SCREENWISE_LAUNCH_PROFILE', 'Process')
+$profilePsi = [Diagnostics.ProcessStartInfo]::new()
+Set-DeploymentLaunchProfile -StartInfo $profilePsi
+Check ($profilePsi.EnvironmentVariables['SCREENWISE_LAUNCH_PROFILE'] -ceq 'deployment') 'launcher start marks the GUI child as a deployment launch'
+Check ([Environment]::GetEnvironmentVariable('SCREENWISE_LAUNCH_PROFILE', 'Process') -ceq $profileBefore) 'launch profile is set for the child only'
+$startText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Start-ScreenWise.ps1')
+Check ($startText.IndexOf('Set-DeploymentLaunchProfile -StartInfo $psi') -gt 0 -and
+    $startText.IndexOf('Set-DeploymentLaunchProfile -StartInfo $psi') -lt $startText.IndexOf('$process.Start()')) 'start script sets the launch profile before starting the GUI'
+Check ($startText.Contains("EnvironmentVariables.Remove('SCREENWISE_PI_FULL_TOOLS')")) 'start script never passes an inherited full-tools opt-in'
+$deployText = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Deploy-ScreenWise.ps1')
+Check ($deployText.IndexOf('Write-DeploymentLaunchMarker -StartScript $launchScript -ManifestPath $manifestPath') -gt
+    $deployText.IndexOf('Set-Content -LiteralPath $manifestPath')) 'deploy writes the launcher record after the manifest'
 Reject { Assert-DeploymentPath (Join-Path $repo 'README.md') $private } 'outside private root'
 Reject { Assert-DeploymentPath (Join-Path $private '..\README.md') $private } 'parent traversal'
 Check ((Assert-DeploymentPath (Join-Path $root 'release') $private) -eq (Join-Path $root 'release')) 'local path'
